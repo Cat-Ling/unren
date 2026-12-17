@@ -1,14 +1,15 @@
 # UnRen-Go
 
-Cross-platform Ren'Py game utility - Ported from [Unren 1.0.11d](https://f95zone.to/threads/unren-bat-v1-0-11d-rpa-extractor-rpyc-decompiler-console-developer-menu-enabler.3083/) 
+Cross-platform Ren'Py game utility ported from [UnRen 1.0.11d](https://f95zone.to/threads/unren-bat-v1-0-11d-rpa-extractor-rpyc-decompiler-console-developer-menu-enabler.3083/).
 
 ## Features
 
-- **RPA Extraction**: Extract files from `.rpa` archives (RPA-2.0, RPA-3.0, and RPA-3.2)
-- **Enable Console**: Developer console (SHIFT+O) and dev menu (SHIFT+D)
-- **Quick Save/Load**: F5/F9 hotkeys for quick save and load
-- **Skip Unseen**: Force-enable skipping of all text including unseen content
-- **Rollback**: Enable infinite rollback with scroll wheel
+- **RPA Extraction**: Extract `.rpa` archives (RPA-2.0, RPA-3.0, RPA-3.2)
+- **RPYC/RPYMC Decompilation**: Batch-decompile `.rpyc` and `.rpymc` files via embedded `unrpyc` (Python 2 and Python 3)
+- **Enable Console**: Developer console (`SHIFT+O`) and dev menu (`SHIFT+D`)
+- **Quick Save/Load**: Configurable hotkeys (`F5`/`F9` by default)
+- **Skip Unseen**: Force-enable skipping of unseen text
+- **Rollback**: Enable rollback with scroll wheel
 
 ## Installation
 
@@ -18,43 +19,47 @@ go build -o unren-go .
 ```
 
 ### Pre-built binaries
-Download from the [releases page](https://github.com/Cat-Ling/unren) for your platform:
+Download a release binary for your platform from the [releases page](https://github.com/Cat-Ling/unren/releases).
 
 ## Usage
 
 ### Interactive Mode
-Run without arguments to launch the interactive menu:
+Run without flags to launch the interactive menu:
 ```bash
 ./unren-go
 ```
 
-If the game files aren't found, you'll see a **Recovery Menu** allowing you to browse directories interactively to locate the game.
+If no game is detected in the current directory, the Recovery Menu lets you browse for or drag-and-drop a game folder. In headless environments (`CI`, `GITHUB_ACTIONS`, or `/dev/null` stdin), passing no flags exits with status `1`.
 
-### Automation & CLI Mode
-Run with flags to perform actions immediately (no menu):
+### CLI Mode
+Run with flags to execute actions directly:
 ```bash
-# Extract RPA and Decompile RPYC
+# Extract RPA and decompile RPYC/RPYMC
 ./unren-go -e -d /path/to/game
 
-# Perform ALL actions (Extract + Decompile + Apply all patches)
-./unren-go --all /path/to/game
+# Extract, force-decompile, clean up source archives/bytecode, and apply all patches
+./unren-go -a -c -f /path/to/game
 
-# Enable specific features
+# Enable specific patches
 ./unren-go --console --skip /path/to/game
 ```
 
 ### Options
+
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--extract` | `-e` | Extract RPA packages |
-| `--decompile` | `-d` | Decompile RPYC files |
-| `--clean` | `-c` | Cleanup processed source files |
-| `--all` | `-a` | Perform all actions |
-| `--console` | | Enable Developer Console/Menu |
-| `--quicksave` | | Enable Quick Save/Load |
-| `--skip` | | Force enable skipping unseen content |
-| `--rollback` | | Force enable infinite rollback |
-| `--help` | `-h` | Show help and valid usages |
+| `--decompile` | `-d` | Decompile `.rpyc`/`.rpymc` files |
+| `--clean` | `-c` | Remove `.rpa`/`.rpyc`/`.rpymc` files after successful processing |
+| `--force` | `-f` | Overwrite existing `.rpy`/`.rpym` files during decompilation |
+| `--all` | `-a` | Run extract, decompile, and all patches |
+| `--console` | | Enable Developer Console and Dev Menu |
+| `--quicksave` | | Enable Quick Save and Quick Load |
+| `--quicksave-key` | | Ren'Py key constant for Quick Save (default: `K_F5`) |
+| `--quickload-key` | | Ren'Py key constant for Quick Load (default: `K_F9`) |
+| `--skip` | | Force-enable skipping unseen content |
+| `--rollback` | | Force-enable rollback |
+| `--help` | `-h` | Show help message |
 | `--version` | `-v` | Show version info |
 
 ## License

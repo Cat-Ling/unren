@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,98 +17,109 @@ import (
 	"github.com/unren/unren-go/utils"
 )
 
-const version = "0.0.6"
+var version = "0.0.6"
+
+var stdinReader = bufio.NewReader(os.Stdin)
 
 func main() {
-	// Parse command-line flags
-	var (
-		showVersion bool
-		gameDir     string
+	os.Exit(run(os.Args[1:]))
+}
 
-		// Action flags
-		extract   bool
-		decompile bool
-		console   bool
-		quicksave bool
-		skip      bool
-		rollback  bool
-		all       bool
-		clean     bool
+func run(rawArgs []string) int {
+	var (
+		showVersion  bool
+		gameDir      string
+		extract      bool
+		decompile    bool
+		console      bool
+		quicksave    bool
+		skip         bool
+		rollback     bool
+		all          bool
+		clean        bool
+		force        bool
+		quickSaveKey string
+		quickLoadKey string
 	)
 
-	// Custom Usage
-	flag.Usage = func() {
+	fs := flag.NewFlagSet(filepath.Base(os.Args[0]), flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "UnRen-Go v%s\n", version)
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] [game_directory]\n\n", filepath.Base(os.Args[0]))
 
 		fmt.Fprintln(os.Stderr, "General Options:")
-		fmt.Fprintln(os.Stderr, "  -h, --help       Show this help message")
-		fmt.Fprintln(os.Stderr, "  -v, --version    Show version information")
+		fmt.Fprintln(os.Stderr, "  -h, --help             Show this help message")
+		fmt.Fprintln(os.Stderr, "  -v, --version          Show version information")
 
 		fmt.Fprintln(os.Stderr, "\nActions:")
-		fmt.Fprintln(os.Stderr, "  -e, --extract    Extract RPA packages")
-		fmt.Fprintln(os.Stderr, "  -d, --decompile  Decompile RPYC files")
-		fmt.Fprintln(os.Stderr, "  -a, --all        Perform ALL actions (extract, decompile, apply all patches)")
+		fmt.Fprintln(os.Stderr, "  -e, --extract          Extract RPA packages")
+		fmt.Fprintln(os.Stderr, "  -d, --decompile        Decompile RPYC/RPYMC files")
+		fmt.Fprintln(os.Stderr, "  -a, --all              Perform ALL actions (extract, decompile, apply all patches)")
 
 		fmt.Fprintln(os.Stderr, "\nPatches:")
-		fmt.Fprintln(os.Stderr, "  --console        Enable Developer Console (SHIFT+O) and Menu (SHIFT+D)")
-		fmt.Fprintln(os.Stderr, "  --quicksave      Enable Quick Save (F5) and Quick Load (F9)")
-		fmt.Fprintln(os.Stderr, "  --skip           Force enable skipping of unseen content")
-		fmt.Fprintln(os.Stderr, "  --rollback       Force enable rollback (scroll wheel)")
+		fmt.Fprintln(os.Stderr, "  --console              Enable Developer Console (SHIFT+O) and Menu (SHIFT+D)")
+		fmt.Fprintln(os.Stderr, "  --quicksave            Enable Quick Save and Quick Load")
+		fmt.Fprintln(os.Stderr, "  --quicksave-key KEY    Ren'Py key constant for Quick Save (default: K_F5)")
+		fmt.Fprintln(os.Stderr, "  --quickload-key KEY    Ren'Py key constant for Quick Load (default: K_F9)")
+		fmt.Fprintln(os.Stderr, "  --skip                 Force enable skipping of unseen content")
+		fmt.Fprintln(os.Stderr, "  --rollback             Force enable rollback (scroll wheel)")
 
 		fmt.Fprintln(os.Stderr, "\nAdvanced:")
-		fmt.Fprintln(os.Stderr, "  --clean          Remove source files (.rpa/.rpyc) after SUCCESSFUL extraction/decompilation")
+		fmt.Fprintln(os.Stderr, "  -c, --clean            Remove source files (.rpa/.rpyc) after SUCCESSFUL extraction/decompilation")
+		fmt.Fprintln(os.Stderr, "  -f, --force            Overwrite existing .rpy/.rpym files during decompilation")
 
 		fmt.Fprintln(os.Stderr, "\nExamples:")
 		fmt.Fprintf(os.Stderr, "  %s -e -d /path/to/game\n", filepath.Base(os.Args[0]))
 		fmt.Fprintf(os.Stderr, "  %s --all .\n", filepath.Base(os.Args[0]))
 	}
 
-	// Define flags (support both short and long versions where applicable)
-	// We use direct bindings for one version and manual aliasing for the other if needed,
-	// or just document them as aliases if using a third-party lib.
-	// Since we are using stdlib 'flag', we have to register explicitly.
+	fs.BoolVar(&showVersion, "version", false, "Show version")
+	fs.BoolVar(&showVersion, "v", false, "Show version (short)")
+	fs.BoolVar(&extract, "extract", false, "Extract RPA")
+	fs.BoolVar(&extract, "e", false, "Extract RPA (short)")
+	fs.BoolVar(&decompile, "decompile", false, "Decompile RPYC")
+	fs.BoolVar(&decompile, "d", false, "Decompile RPYC (short)")
+	fs.BoolVar(&all, "all", false, "Do everything")
+	fs.BoolVar(&all, "a", false, "Do everything (short)")
+	fs.BoolVar(&console, "console", false, "Enable console")
+	fs.BoolVar(&quicksave, "quicksave", false, "Enable quicksave")
+	fs.StringVar(&quickSaveKey, "quicksave-key", "K_F5", "Quick Save key")
+	fs.StringVar(&quickLoadKey, "quickload-key", "K_F9", "Quick Load key")
+	fs.BoolVar(&skip, "skip", false, "Enable skip")
+	fs.BoolVar(&rollback, "rollback", false, "Enable rollback")
+	fs.BoolVar(&clean, "clean", false, "Remove source files on success")
+	fs.BoolVar(&clean, "c", false, "Remove source files on success (short)")
+	fs.BoolVar(&force, "force", false, "Overwrite existing decompiled files")
+	fs.BoolVar(&force, "f", false, "Overwrite existing decompiled files (short)")
 
-	flag.BoolVar(&showVersion, "version", false, "Show version")
-	flag.BoolVar(&showVersion, "v", false, "Show version (short)")
-
-	flag.BoolVar(&extract, "extract", false, "Extract RPA")
-	flag.BoolVar(&extract, "e", false, "Extract RPA (short)")
-
-	flag.BoolVar(&decompile, "decompile", false, "Decompile RPYC")
-	flag.BoolVar(&decompile, "d", false, "Decompile RPYC (short)")
-
-	flag.BoolVar(&all, "all", false, "Do everything")
-	flag.BoolVar(&all, "a", false, "Do everything (short)")
-
-	flag.BoolVar(&console, "console", false, "Enable console")
-	flag.BoolVar(&quicksave, "quicksave", false, "Enable quicksave")
-	flag.BoolVar(&skip, "skip", false, "Enable skip")
-	flag.BoolVar(&rollback, "rollback", false, "Enable rollback")
-
-	flag.BoolVar(&clean, "clean", false, "Remove source files on success")
-	flag.BoolVar(&clean, "c", false, "Remove source files on success (short)")
-
-	flag.Parse()
+	// Reorder args so flags placed after the game path (e.g. `unren-go /path --console`) are still parsed.
+	if err := fs.Parse(reorderArgs(rawArgs)); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
 
 	if showVersion {
 		fmt.Printf("UnRen-Go v%s\n", version)
-		return
+		return 0
 	}
 
-	// Handle positional argument for game directory
-	if flag.NArg() > 0 {
-		gameDir = strings.Trim(flag.Arg(0), "\"'")
+	if fs.NArg() > 0 {
+		gameDir = strings.Trim(fs.Arg(0), "\"'")
 	} else {
 		gameDir = "."
 	}
 
-	// Determine if running in automation mode
+	patchCfg := &patcher.Config{
+		QuickSaveKey: quickSaveKey,
+		QuickLoadKey: quickLoadKey,
+	}
+
 	automationMode := extract || decompile || console || quicksave || skip || rollback || all
 
-	// Detect game loop
 	var game *detector.GameInfo
-
 	for {
 		var err error
 		game, err = detector.DetectGame(gameDir)
@@ -115,13 +127,15 @@ func main() {
 			break
 		}
 
-		// Validation failed
-		if automationMode {
-			fmt.Println()
-			fmt.Printf("   ! Error: Cannot locate game files, unable to continue.\n")
-			fmt.Printf("     Path: %s\n", gameDir)
-			fmt.Println()
-			return
+		if automationMode || isHeadless() {
+			fmt.Fprintln(os.Stderr)
+			fmt.Fprintf(os.Stderr, "   ! Error: Cannot locate game files, unable to continue.\n")
+			fmt.Fprintf(os.Stderr, "     Path: %s\n", gameDir)
+			if !automationMode {
+				fmt.Fprintln(os.Stderr, "     Non-interactive environment detected; pass CLI flags (e.g. --all /path/to/game).")
+			}
+			fmt.Fprintln(os.Stderr)
+			return 1
 		}
 
 		utils.ClearTerminal()
@@ -135,10 +149,12 @@ func main() {
 		fmt.Println("    3) Exit")
 		fmt.Println()
 
-		option := readInput("Enter number 1-3 (or drag & drop folder): ")
+		option, ok := readInput("Enter number 1-3 (or drag & drop folder): ")
+		if !ok {
+			return 1
+		}
 		fmt.Println()
 
-		// Try to treat input as a path first (drag-and-drop support)
 		cleanedPath := strings.Trim(option, "\"'")
 		if cleanedPath != "" && utils.DirExists(cleanedPath) {
 			gameDir = cleanedPath
@@ -150,15 +166,15 @@ func main() {
 			newDir := browseDirectory(gameDir)
 			if newDir != "" {
 				gameDir = newDir
-				continue // Retry detection with new path
+				continue
 			}
-			return // User cancelled browsing
+			return 0
 		case "2":
-			flag.Usage()
+			fs.Usage()
 			waitForKey()
-			return
+			return 0
 		case "3":
-			return
+			return 0
 		default:
 			fmt.Printf("   ! Invalid option: %s\n", option)
 			fmt.Println("     Please enter 1, 2, 3, or a valid path.")
@@ -170,64 +186,90 @@ func main() {
 
 	if automationMode {
 		if all {
-			handleAllOptions(game, clean)
-			return
+			if !handleAllOptions(game, clean, force, patchCfg) {
+				return 1
+			}
+			return 0
 		}
 
+		ok := true
 		if extract {
-			handleExtractRPA(game, clean)
+			if !handleExtractRPA(game, clean) {
+				ok = false
+			}
 			fmt.Println()
 		}
 		if decompile {
-			handleDecompileRPYC(game, clean)
+			if !handleDecompileRPYC(game, clean, force) {
+				ok = false
+			}
 			fmt.Println()
 		}
 		if console {
-			handleEnableConsole(game)
+			if !handleEnableConsole(game, patchCfg) {
+				ok = false
+			}
 		}
 		if quicksave {
-			handleEnableQuickSave(game)
+			if !handleEnableQuickSave(game, patchCfg) {
+				ok = false
+			}
 		}
 		if skip {
-			handleEnableSkip(game)
+			if !handleEnableSkip(game, patchCfg) {
+				ok = false
+			}
 		}
 		if rollback {
-			handleEnableRollback(game)
+			if !handleEnableRollback(game, patchCfg) {
+				ok = false
+			}
 		}
-		return
+		if !ok {
+			return 1
+		}
+		return 0
 	}
 
-	// Interactive Mode (Legacy)
-	// Main menu loop
+	if isHeadless() {
+		fmt.Fprintln(os.Stderr, "   ! Error: Non-interactive environment detected and no action flags were given.")
+		fmt.Fprintln(os.Stderr, "     Pass CLI flags such as -e, -d, --all, --console, --quicksave, --skip, or --rollback.")
+		return 1
+	}
+
+	// Interactive Mode
 	for {
 		utils.ClearTerminal()
 		printBanner()
 		printGameInfo(game)
 		printMenu()
-		option := readInput("Enter number 1-8 (or any other key to Exit): ")
+		option, ok := readInput("Enter number 1-8 (or any other key to Exit): ")
+		if !ok {
+			return 0
+		}
 		fmt.Println()
 		printSeparator()
 		fmt.Println()
 
 		switch option {
 		case "1":
-			handleExtractRPA(game, false) // Cleaning disabled in interactive mode for safety unless we add an option
+			handleExtractRPA(game, false)
 		case "2":
-			handleDecompileRPYC(game, false)
+			handleDecompileRPYC(game, false, force)
 		case "3":
-			handleEnableConsole(game)
+			handleEnableConsole(game, patchCfg)
 		case "4":
-			handleEnableQuickSave(game)
+			handleEnableQuickSave(game, patchCfg)
 		case "5":
-			handleEnableSkip(game)
+			handleEnableSkip(game, patchCfg)
 		case "6":
-			handleEnableRollback(game)
+			handleEnableRollback(game, patchCfg)
 		case "7":
-			handleOptionsGroup1(game)
+			handleOptionsGroup1(game, patchCfg)
 		case "8":
-			handleAllOptions(game, false)
+			handleAllOptions(game, false, force, patchCfg)
 		default:
-			return
+			return 0
 		}
 
 		fmt.Println()
@@ -236,21 +278,64 @@ func main() {
 		fmt.Println("  Finished!")
 		fmt.Println()
 
-		again := readInput("Enter \"1\" to go back to the menu, or any other key to exit: ")
-		if again != "1" {
-			return
+		again, ok := readInput("Enter \"1\" to go back to the menu, or any other key to exit: ")
+		if !ok || again != "1" {
+			return 0
 		}
 		fmt.Println()
 	}
 }
 
+// reorderArgs moves flag tokens before positional arguments so Go's flag package
+// accepts both `unren-go -e /path` and `unren-go /path -e`.
+func reorderArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"--quicksave-key": true,
+		"-quicksave-key":  true,
+		"--quickload-key": true,
+		"-quickload-key":  true,
+	}
+
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			flags = append(flags, arg)
+			if valueFlags[arg] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			positional = append(positional, arg)
+		}
+	}
+	return append(flags, positional...)
+}
+
+func isHeadless() bool {
+	if os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
+		return true
+	}
+	// Treat /dev/null stdin (cron, systemd, background jobs) as headless.
+	if info, err := os.Stdin.Stat(); err == nil {
+		if nullInfo, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, nullInfo) {
+			return true
+		}
+	}
+	return false
+}
+
 func printBanner() {
 	fmt.Println()
-	fmt.Println("     __  __      ____               __          __")
-	fmt.Println("    / / / /___  / __ \\___  ____    / /_  ____ _/ /_")
-	fmt.Println("   / / / / __ \\/ /_/ / _ \\/ __ \\  / __ \\/ __ `/ __/")
-	fmt.Println("  / /_/ / / / / _, _/  __/ / / / / /_/ / /_/ / /_")
-	fmt.Println("  \\____/_/ /_/_/ |_|\\___/_/ /_(_)_.___/\\__,_/\\__/ v" + version)
+	fmt.Println("     __  __      ____                 ______")
+	fmt.Println("    / / / /___  / __ \\___  ____      / ____/___")
+	fmt.Println("   / / / / __ \\/ /_/ / _ \\/ __ \\____/ / __/ __ \\")
+	fmt.Println("  / /_/ / / / / _, _/  __/ / / /___/ /_/ / /_/ /")
+	fmt.Println("  \\____/_/ /_/_/ |_|\\___/_/ /_/    \\____/\\____/  v" + version)
 	fmt.Println("   Ported from Sam's script @ f95zone.to/members/sam.7899/")
 	fmt.Println()
 	printSeparator()
@@ -294,18 +379,17 @@ func printMenu() {
 	fmt.Println()
 }
 
-func handleExtractRPA(game *detector.GameInfo, clean bool) {
+func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
 	if !game.HasRPAFiles() {
 		fmt.Println("  There were no .rpa files to unpack.")
-		return
+		return true
 	}
 
-	// Use Python-based extraction via runner (matches original batch script behavior)
 	r, err := runner.NewRunner(game)
 	if err != nil {
 		fmt.Printf("    ! Failed to find Python interpreter: %v\n", err)
-		fmt.Println("      RPA extraction requires the game's bundled Python interpreter.")
-		return
+		fmt.Println("      RPA extraction requires the game's bundled Python interpreter or Python on PATH.")
+		return false
 	}
 	defer r.Cleanup()
 
@@ -313,11 +397,13 @@ func handleExtractRPA(game *detector.GameInfo, clean bool) {
 	fmt.Println()
 
 	totalErrors := 0
-
 	for _, rpaPath := range game.RPAFiles {
 		relPath, _ := filepath.Rel(game.GameDir, rpaPath)
-		info, _ := os.Stat(rpaPath)
-		fmt.Printf("    + Unpacking \"%s\" - %s\n", relPath, utils.FormatBytes(info.Size()))
+		sizeStr := "unknown size"
+		if info, statErr := os.Stat(rpaPath); statErr == nil {
+			sizeStr = utils.FormatBytes(info.Size())
+		}
+		fmt.Printf("    + Unpacking \"%s\" - %s\n", relPath, sizeStr)
 
 		if err := r.ExtractRPA(rpaPath); err != nil {
 			fmt.Printf("    ! Failed to extract %s: %v\n", relPath, err)
@@ -346,27 +432,27 @@ func handleExtractRPA(game *detector.GameInfo, clean bool) {
 		}
 	}
 
-	// Refresh RPYC file list in case new files were extracted
-	// This ensures that if decompilation runs after this, it sees the new files
-	if found, err := utils.FindFilesWithExtension(game.GameDir, ".rpyc"); err == nil {
+	// Refresh compiled script list so chained `-e -d` / `--all` sees newly extracted files.
+	if found, err := utils.FindFilesWithExtensions(game.GameDir, ".rpyc", ".rpymc"); err == nil {
 		game.RPYCFiles = found
 	}
+
+	return totalErrors == 0
 }
 
-func handleDecompileRPYC(game *detector.GameInfo, clean bool) {
+func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 	if !game.HasRPYCFiles() {
 		fmt.Println("  There were no .rpyc files to decompile.")
-		return
+		return true
 	}
 
 	fmt.Println("  Setting up decompiler...")
 
-	// Create runner to use embedded Python scripts
 	r, err := runner.NewRunner(game)
 	if err != nil {
 		fmt.Printf("    ! Failed to find Python interpreter: %v\n", err)
-		fmt.Println("    ! RPYC decompilation requires the game's bundled Python interpreter.")
-		return
+		fmt.Println("    ! RPYC decompilation requires the game's bundled Python interpreter or Python on PATH.")
+		return false
 	}
 	defer r.Cleanup()
 
@@ -380,136 +466,142 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool) {
 	fmt.Println("  Searching for rpyc files...")
 	fmt.Println()
 
-	success, skipped, failed, err := r.DecompileAllRPYC()
+	res, err := r.DecompileAllRPYC(force)
 	if err != nil {
 		fmt.Printf("    ! Decompilation error: %v\n", err)
+		return false
 	}
 
 	fmt.Println()
-	// Match batch script summary format
 	fmt.Print("  Summary: ")
-	parts := []string{}
-	if success > 0 {
-		parts = append(parts, fmt.Sprintf("(%d) files newly decompiled", success))
+	var parts []string
+	if res.Success > 0 {
+		parts = append(parts, fmt.Sprintf("(%d) files newly decompiled", res.Success))
 	}
-	if failed > 0 {
-		parts = append(parts, fmt.Sprintf("(%d) files failed to decompile", failed))
+	if res.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("(%d) files failed to decompile", res.Failed))
 	}
-	if skipped > 0 {
-		parts = append(parts, fmt.Sprintf("(%d) decompiled files already exist", skipped))
+	if res.Skipped > 0 {
+		parts = append(parts, fmt.Sprintf("(%d) decompiled files already exist", res.Skipped))
 	}
 	if len(parts) == 0 {
 		fmt.Println("No files processed")
 	} else {
-		for i, p := range parts {
-			if i > 0 {
-				fmt.Print(", ")
-			}
-			fmt.Print(p)
-		}
-		fmt.Println()
+		fmt.Println(strings.Join(parts, ", "))
 	}
 
-	if clean && failed == 0 {
+	if clean && res.Failed == 0 {
 		fmt.Println()
 		fmt.Println("  Cleaning up RPYC files...")
 		cleaned := 0
-		for _, rpycPath := range game.RPYCFiles {
+		for _, rpycPath := range res.Cleanable {
 			if err := os.Remove(rpycPath); err == nil {
 				cleaned++
 			} else {
 				fmt.Printf("    ! Failed to remove %s: %v\n", filepath.Base(rpycPath), err)
 			}
 		}
-		fmt.Printf("    Removed %d .rpyc file(s).\n", cleaned)
-	} else if clean && failed > 0 {
+		fmt.Printf("    Removed %d .rpyc/.rpymc file(s).\n", cleaned)
+	} else if clean && res.Failed > 0 {
 		fmt.Println()
-		fmt.Printf("  ! Skipping cleanup because %d files failed to decompile.\n", failed)
+		fmt.Printf("  ! Skipping cleanup because %d files failed to decompile.\n", res.Failed)
 	}
+
+	return res.Failed == 0
 }
 
-func handleEnableConsole(game *detector.GameInfo) {
+func handleEnableConsole(game *detector.GameInfo, cfg *patcher.Config) bool {
 	fmt.Println("  Creating Developer/Console file...")
 
-	p := patcher.New(game.GameDir, nil)
+	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableConsole(); err != nil {
 		fmt.Printf("    ! Failed: %v\n", err)
-		return
+		return false
 	}
 
 	fmt.Println("    + Console: SHIFT+O")
 	fmt.Println("    + Dev Menu: SHIFT+D")
+	return true
 }
 
-func handleEnableQuickSave(game *detector.GameInfo) {
+func handleEnableQuickSave(game *detector.GameInfo, cfg *patcher.Config) bool {
 	fmt.Println("  Creating Quick Save/Quick Load file...")
 
-	p := patcher.New(game.GameDir, nil)
+	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableQuickSave(); err != nil {
 		fmt.Printf("    ! Failed: %v\n", err)
-		return
+		return false
 	}
 
-	fmt.Println("    Default hotkeys:")
-	fmt.Println("    + Quick Save: F5")
-	fmt.Println("    + Quick Load: F9")
+	fmt.Println("    Hotkeys:")
+	fmt.Printf("    + Quick Save: %s\n", cfg.QuickSaveKey)
+	fmt.Printf("    + Quick Load: %s\n", cfg.QuickLoadKey)
+	return true
 }
 
-func handleEnableSkip(game *detector.GameInfo) {
+func handleEnableSkip(game *detector.GameInfo, cfg *patcher.Config) bool {
 	fmt.Println("  Creating skip file...")
 
-	p := patcher.New(game.GameDir, nil)
+	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableSkip(); err != nil {
 		fmt.Printf("    ! Failed: %v\n", err)
-		return
+		return false
 	}
 
 	fmt.Println("    + You can now skip all text using TAB and CTRL keys")
+	return true
 }
 
-func handleEnableRollback(game *detector.GameInfo) {
+func handleEnableRollback(game *detector.GameInfo, cfg *patcher.Config) bool {
 	fmt.Println("  Creating rollback file...")
 
-	p := patcher.New(game.GameDir, nil)
+	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableRollback(); err != nil {
 		fmt.Printf("    ! Failed: %v\n", err)
-		return
+		return false
 	}
 
 	fmt.Println("    + You can now rollback using the scrollwheel")
+	return true
 }
 
-func handleOptionsGroup1(game *detector.GameInfo) {
-	handleEnableConsole(game)
+func handleOptionsGroup1(game *detector.GameInfo, cfg *patcher.Config) bool {
+	ok := handleEnableConsole(game, cfg)
 	fmt.Println()
-	handleEnableQuickSave(game)
+	ok = handleEnableQuickSave(game, cfg) && ok
 	fmt.Println()
-	handleEnableSkip(game)
+	ok = handleEnableSkip(game, cfg) && ok
 	fmt.Println()
-	handleEnableRollback(game)
+	ok = handleEnableRollback(game, cfg) && ok
+	return ok
 }
 
-func handleAllOptions(game *detector.GameInfo, clean bool) {
-	handleExtractRPA(game, clean)
+func handleAllOptions(game *detector.GameInfo, clean bool, force bool, cfg *patcher.Config) bool {
+	ok := handleExtractRPA(game, clean)
 	fmt.Println()
-	handleDecompileRPYC(game, clean)
+	ok = handleDecompileRPYC(game, clean, force) && ok
 	fmt.Println()
-	handleOptionsGroup1(game)
+	ok = handleOptionsGroup1(game, cfg) && ok
+	return ok
 }
 
-func readInput(prompt string) string {
+func readInput(prompt string) (string, bool) {
 	fmt.Print("  " + prompt)
-	reader := bufio.NewReader(os.Stdin)
-	input, _ := reader.ReadString('\n')
-	return strings.TrimSpace(input)
+	input, err := stdinReader.ReadString('\n')
+	if err != nil && err != io.EOF {
+		return "", false
+	}
+	if err == io.EOF && strings.TrimSpace(input) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(input), true
 }
 
 func waitForKey() {
 	fmt.Print("            Press Enter to exit...")
-	bufio.NewReader(os.Stdin).ReadString('\n')
+	_, _ = stdinReader.ReadString('\n')
 }
 
-// browseDirectory allows interactive directory selection
 func browseDirectory(startPath string) string {
 	currentPath, err := filepath.Abs(startPath)
 	if err != nil {
@@ -532,14 +624,16 @@ func browseDirectory(startPath string) string {
 		fmt.Println("  [.]   SELECT CURRENT DIRECTORY")
 		fmt.Println()
 
-		// List directories with numbers
 		for i, dir := range dirs {
 			fmt.Printf("  [%d]   %s\n", i+1, dir)
 		}
 
 		fmt.Println()
 		fmt.Println("  Enter number to navigate, 'u' to go Up, 's' to Select, or 'q' to Quit")
-		input := readInput("Selection: ")
+		input, ok := readInput("Selection: ")
+		if !ok {
+			return ""
+		}
 
 		switch strings.ToLower(input) {
 		case "u", "..":
@@ -549,10 +643,8 @@ func browseDirectory(startPath string) string {
 		case "q":
 			return ""
 		default:
-			// Try to parse number
 			var selection int
-			_, err := fmt.Sscanf(input, "%d", &selection)
-			if err == nil {
+			if _, err := fmt.Sscanf(input, "%d", &selection); err == nil {
 				if selection > 0 && selection <= len(dirs) {
 					currentPath = filepath.Join(currentPath, dirs[selection-1])
 					continue
@@ -563,7 +655,6 @@ func browseDirectory(startPath string) string {
 	}
 }
 
-// listSubdirectories returns a list of subdirectory names in the given path
 func listSubdirectories(path string) ([]string, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil {

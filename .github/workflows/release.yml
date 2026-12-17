@@ -1,7 +1,6 @@
 name: Build and Release
 
 on:
-  # Manual trigger with version bump type
   workflow_dispatch:
     inputs:
       bump_type:
@@ -13,7 +12,6 @@ on:
           - patch
           - minor
           - major
-  # Auto trigger on push to main
   push:
     branches: [main, master]
     paths-ignore:
@@ -26,43 +24,43 @@ permissions:
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # Need full history for version calculation
-      
+          fetch-depth: 0
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
-      
+          go-version-file: 'go.mod'
+
+      - name: Run tests and vet
+        run: |
+          go vet ./...
+          go test -race ./...
+
       - name: Get latest tag
         id: get_tag
         run: |
-          # Get latest tag, or default to v0.0.0 if none exists
           LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
           echo "latest_tag=$LATEST_TAG" >> $GITHUB_OUTPUT
           echo "Latest tag: $LATEST_TAG"
-      
+
       - name: Calculate new version
         id: calc_version
         run: |
           LATEST="${{ steps.get_tag.outputs.latest_tag }}"
-          # Remove 'v' prefix
           VERSION=${LATEST#v}
-          
-          # Split into major.minor.patch
+
           IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
-          
-          # Default to patch bump for push events, use input for manual
+
           BUMP_TYPE="${{ github.event.inputs.bump_type }}"
           if [ -z "$BUMP_TYPE" ]; then
             BUMP_TYPE="patch"
           fi
-          
-          # Bump version
+
           case $BUMP_TYPE in
             major)
               MAJOR=$((MAJOR + 1))
@@ -77,44 +75,41 @@ jobs:
               PATCH=$((PATCH + 1))
               ;;
           esac
-          
+
           NEW_VERSION="v${MAJOR}.${MINOR}.${PATCH}"
           echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
           echo "New version: $NEW_VERSION"
-      
+
       - name: Update version in main.go
         run: |
           NEW_VERSION="${{ steps.calc_version.outputs.new_version }}"
           VERSION_NUM="${NEW_VERSION#v}"
-          sed -i "s/const version = \".*\"/const version = \"$VERSION_NUM\"/" main.go
+          sed -i "s/var version = \".*\"/var version = \"$VERSION_NUM\"/" main.go
           echo "Updated main.go to version $VERSION_NUM"
-      
+
       - name: Run build script
         run: |
           chmod +x build.sh
           ./build.sh
-      
+
       - name: Get commit info
         id: commit_info
         run: |
-          # Get commit title and message
           COMMIT_TITLE=$(git log -1 --pretty=format:'%s')
           COMMIT_MESSAGE=$(git log -1 --pretty=format:'%b')
           COMMIT_SHA=$(git rev-parse --short HEAD)
           COMMIT_AUTHOR=$(git log -1 --pretty=format:'%an')
-          
-          # Write to multiline output
+
           echo "title=$COMMIT_TITLE" >> $GITHUB_OUTPUT
           echo "sha=$COMMIT_SHA" >> $GITHUB_OUTPUT
           echo "author=$COMMIT_AUTHOR" >> $GITHUB_OUTPUT
-          
-          # Handle multiline message
+
           {
             echo 'message<<EOF'
             echo "$COMMIT_MESSAGE"
             echo 'EOF'
           } >> $GITHUB_OUTPUT
-      
+
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
@@ -122,15 +117,13 @@ jobs:
           name: UnRen-Go ${{ steps.calc_version.outputs.new_version }}
           body: |
             ## ${{ steps.commit_info.outputs.title }}
-            
+
             ${{ steps.commit_info.outputs.message }}
-            
-            ---
-            
+
             **Commit:** [`${{ steps.commit_info.outputs.sha }}`](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
-            
+
             ### Downloads
-            
+
             | Platform | Architecture | File |
             |----------|--------------|------|
             | Windows | x64 | `unren-go-windows-x64.exe` |

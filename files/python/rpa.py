@@ -99,8 +99,13 @@ def mkdirp(path):
 if __name__ == "__main__":
     import sys
     rpa = RPA(sys.argv[1])
+    base_dir = os.path.abspath('.')
     for file, contents in rpa.files.items():
-        # print("{0:10} {1}".format(len(contents), file))
-        mkdirp(os.path.dirname(file))
-        with open(file, 'wb') as f:
+        dest_path = os.path.abspath(os.path.join(base_dir, file))
+        if dest_path != base_dir and not dest_path.startswith(base_dir + os.sep):
+            raise ValueError('Refusing to extract path outside output directory: {0}'.format(file))
+        dest_dir = os.path.dirname(dest_path)
+        if dest_dir and not os.path.isdir(dest_dir):
+            os.makedirs(dest_dir)
+        with open(dest_path, 'wb') as f:
             f.write(contents)

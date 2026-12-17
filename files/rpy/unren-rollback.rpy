@@ -14,5 +14,5 @@ init 999 python:
 
     try:
         config.keymap['rollback'] = ['K_PAGEUP', 'repeat_K_PAGEUP', 'K_AC_BACK', 'mousedown_4']
-    except:
+    except Exception:
         pass

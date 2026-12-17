@@ -144,11 +144,3 @@ func ExtractUnrpyc(destDir string, python3 bool) error {
 
 	return nil
 }
-
-// GetUnrpycMainScript returns the main unrpyc.py script content.
-func GetUnrpycMainScript(python3 bool) ([]byte, error) {
-	if python3 {
-		return unrpycPy3.ReadFile("python/unrpyc_py3/unrpyc.py")
-	}
-	return unrpycPy2.ReadFile("python/unrpyc_py2/unrpyc.py")
-}

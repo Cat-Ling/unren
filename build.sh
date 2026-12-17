@@ -1,53 +1,54 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Cross-platform build script for UnRen-Go
 # Builds for Windows, Linux, macOS on x64/x86/ARM architectures
+set -euo pipefail
 
-VERSION="0.0.6"
+cd "$(dirname "$0")"
+
+VERSION="${VERSION:-$(sed -n 's/^var version = "\(.*\)"/\1/p' main.go)}"
 OUTPUT_DIR="dist"
 BINARY_NAME="unren-go"
 
 mkdir -p "$OUTPUT_DIR"
 
-echo "Building UnRen-Go v$VERSION for all platforms..."
+echo "Building UnRen-Go v${VERSION} for all platforms..."
 echo ""
 
-# Build targets: GOOS/GOARCH combinations
-# Format: "os/arch[:output_suffix]"
 TARGETS=(
-    # Windows
     "windows/amd64:windows-x64.exe"
     "windows/386:windows-x86.exe"
     "windows/arm64:windows-arm64.exe"
-    
-    # Linux
     "linux/amd64:linux-x64"
     "linux/386:linux-x86"
     "linux/arm64:linux-arm64"
-    "linux/arm:linux-arm"  # For Raspberry Pi etc.
-    
-    # macOS
+    "linux/arm:linux-arm"
     "darwin/amd64:macos-x64"
-    "darwin/arm64:macos-arm64"  # Apple Silicon
+    "darwin/arm64:macos-arm64"
 )
+
+failures=0
 
 for target in "${TARGETS[@]}"; do
     IFS=':' read -r platform suffix <<< "$target"
     IFS='/' read -r goos goarch <<< "$platform"
-    
-    output="$OUTPUT_DIR/${BINARY_NAME}-${suffix}"
-    
-    echo "  Building $output..."
-    
-    CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch go build -ldflags="-s -w" -o "$output" . 2>&1
-    
-    if [ $? -eq 0 ]; then
+
+    output="${OUTPUT_DIR}/${BINARY_NAME}-${suffix}"
+    echo "  Building ${output}..."
+
+    if CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags="-s -w -X main.version=${VERSION}" -o "$output" .; then
         size=$(ls -lh "$output" | awk '{print $5}')
-        echo "    ✓ $output ($size)"
+        echo "    OK ${output} (${size})"
     else
-        echo "    ✗ Failed to build $output"
+        echo "    FAIL ${output}" >&2
+        failures=$((failures + 1))
     fi
 done
 
 echo ""
-echo "Build complete! Binaries in $OUTPUT_DIR/"
+if [ "$failures" -gt 0 ]; then
+    echo "Build failed for ${failures} target(s)." >&2
+    exit 1
+fi
+
+echo "Build complete! Binaries in ${OUTPUT_DIR}/"
 ls -la "$OUTPUT_DIR/"

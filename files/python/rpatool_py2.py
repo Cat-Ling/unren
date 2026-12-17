@@ -437,13 +437,19 @@ if __name__ == "__main__":
                 outfile = filename
 
             try:
+                base_dir = os.path.abspath(output)
+                dest_path = os.path.abspath(os.path.join(base_dir, outfile))
+                if dest_path != base_dir and not dest_path.startswith(base_dir + os.sep):
+                    raise ValueError('Refusing to extract path outside output directory: {0}'.format(outfile))
+
                 contents = archive.read(filename)
 
                 # Create output directory for file if not present.
-                if not os.path.exists(os.path.dirname(os.path.join(output, outfile))):
-                    os.makedirs(os.path.dirname(os.path.join(output, outfile)))
+                dest_dir = os.path.dirname(dest_path)
+                if dest_dir and not os.path.exists(dest_dir):
+                    os.makedirs(dest_dir)
 
-                with open(os.path.join(output, outfile), 'wb') as file:
+                with open(dest_path, 'wb') as file:
                     file.write(contents)
             except Exception as e:
                 print('Could not extract file {0} from archive: {1}'.format(filename, e), file=sys.stderr)

@@ -137,7 +137,6 @@ func (p *Patcher) removeIfExists(path string) error {
 func (p *Patcher) writeFile(filename string, content []byte) error {
 	path := filepath.Join(p.gameDir, filename)
 
-	// Remove existing file if present
 	_ = p.removeIfExists(path)
 
 	if err := os.WriteFile(path, content, 0644); err != nil {

@@ -1,89 +1,20 @@
-# Gems & Hacks
+# Implementation Notes
 
-This document outlines the specific workarounds and "hacky" solutions implemented in `unren-go` to support complex features like cross-platform macOS detection and robust automation piping.
+Key workarounds and design decisions in `unren-go`:
 
-## 1. macOS `.app` Transparency (The Detector Hack)
-**Using macOS Game Files on Linux/Windows**
+## 1. macOS `.app` Bundle Detection (`detector/detector.go`)
+Ren'Py macOS bundles store game data under `Contents/Resources/autorun/game` and libraries in either `autorun/lib` or `Contents/Resources/lib`. `DetectGame` checks for `Contents/Resources/autorun`, captures the `.app` directory name for display, and redirects `absDir` to `autorun` so the rest of the detection pipeline works identically across platforms.
 
-Ren'Py games on macOS are packaged as `.app` bundles, which are directories. The actual game assets (RPYC/RPA) live deep inside at `Contents/Resources/autorun/`.
-To make this transparent to the user (so they can just point at `Game.app`), we implemented a path redirection hack in `detector/detector.go`.
+## 2. Host-Compatible Python Resolution & Isolated Temp Staging (`runner/runner.go`)
+`findPython` searches `lib/` using host-OS and architecture-specific Ren'Py directory names (`py3-linux-aarch64`, `py3-mac-universal`, `py3-windows-x86_64`, etc.), guards `Contents/MacOS/python` to `darwin`, and falls back to a compatible system Python on `PATH` when inspecting a cross-OS game bundle (such as a Windows or macOS build on Linux).
 
-**Location:** `detector/detector.go` -> `DetectGame`
-**The Hack:**
-```go
-// Check for macOS App Bundle structure
-if strings.HasSuffix(absDir, ".app") || strings.Contains(absDir, ".app/") {
-    // ...
-    macAutorun := filepath.Join(absDir, "Contents", "Resources", "autorun")
-    if utils.DirExists(macAutorun) {
-        // Switch context to the autorun folder which acts as the game root
-        absDir = macAutorun
-    }
-}
-```
-We aggressively rewrite the `absDir` variable if we suspect a macOS bundle. This allows the rest of the detection logic (checking for `game/`) to work unchanged.
+Embedded Python tools (`_rpatool.py`, `_rpa.py`, `unrpyc.py`, `decompiler/`) are staged in an isolated `os.MkdirTemp("", "unren-*")` directory rather than the game root, so cleanup never touches pre-existing game directories (`__pycache__`, etc.). `PYTHONHOME` is only set when a bundled stdlib (`encodings/`) is verified under the interpreter's directory.
 
-## 2. OS-Agnostic Python Detection
-**Finding Mac Binaries on Linux**
+## 3. Pipeline State Refresh & Safe `--clean` (`main.go`, `runner/runner.go`)
+When chaining `-e -d` or `--all`, `handleExtractRPA` re-scans `game/` for `.rpyc`/`.rpymc` files after extraction so decompilation sees newly unpacked scripts. `DecompileAllRPYC` returns the explicit `Cleanable` list of files verified to have a corresponding `.rpy`/`.rpym` output on disk so `--clean` never deletes skipped special files like `un.rpyc`.
 
-Normally, `runner.go` should verify the OS (`runtime.GOOS`) before deciding where to look for the Python interpreter. However, to support analyzing macOS games on Linux (detecting version, etc.), we removed the OS guard.
+## 4. Vendor Script Hardening (`files/python/rpatool*.py`, `rpa.py`)
+Both `rpatool.py` and `rpatool_py2.py` track extraction errors and exit with status `1` on failure so `--clean` never removes an archive after a partial failure. All three extractors (`rpatool.py`, `rpatool_py2.py`, `rpa.py`) validate resolved output paths against the target directory to block `../` path traversal.
 
-**Location:** `runner/runner.go` -> `findPython`
-**The Hack:**
-```go
-// Check for macOS App Bundle structure (Check unconditionally to support cross-OS inspection)
-macExePath := filepath.Join(filepath.Dir(filepath.Dir(libDir)), "MacOS", "python")
-if _, err := os.Stat(macExePath); err == nil {
-    return macExePath, libDir, true, nil
-}
-```
-We check for the Mac binary *unconditionally*. While we can't *execute* this binary on Linux/Windows, detecting it allows the `GameInfo` struct to be populated correctly, letting the tool report the Ren'Py version and file counts even if it can't run the decompression.
-
-## 3. Pipeline State Mutation
-**The `-e -d` Pipeline Fix**
-
-When running `unren-go -e -d`, the tool extracts RPAs and then immediately tries to decompile RPYCs. The problem is that the `game` struct is populated *before* extraction, so the decompiler doesn't know about the files that were just created.
-
-**Location:** `main.go` -> `handleExtractRPA`
-**The Hack:**
-```go
-// Refresh RPYC file list in case new files were extracted
-// This ensures that if decompilation runs after this, it sees the new files
-if found, err := utils.FindFilesWithExtension(game.GameDir, ".rpyc"); err == nil {
-    game.RPYCFiles = found
-}
-```
-We actively mutate the `game.RPYCFiles` slice inside the extraction polling function. This couples the detection state with the extraction action, but it's the most efficient way to ensure the pipeline proceeds without a full re-detection loop.
-
-## 4. Vendor Script Patching
-**Fixing `rpatool.py` Exit Codes**
-
-The original `rpatool` library returns exit code `0` (Success) even if it encounters errors during batch extraction. This made implementing the `--clean` flag dangerous, as we rely on exit codes to know if it's safe to delete source files.
-
-**Location:** `files/python/rpatool.py` (and `rpatool_py2.py`)
-**The Hack:**
-We injected error tracking logic into the upstream script:
-```python
-errors = 0
-# ... inside loops ...
-except Exception as e:
-    errors += 1
-# ... at end of file ...
-if errors > 0:
-    sys.exit(1)
-```
-Instead of wrapping the python execution in complex stderr parsing (which is brittle), we patched the "vendor" code directly to behave like a standard CLI tool. This ensures `unren-go` receives a clear signal (`exit status 1`) if *anything* goes wrong, protecting user data.
-
-## 5. Quote Stripping (The Drag & Drop Fix)
-**Handling Linux/Windows terminal artifacts**
-
-When dragging and dropping a folder into a terminal, many shells wrap the path in single (`'`) or double (`"`) quotes. If passed directly to `os.Stat`, these quotes cause the path to be "not found".
-
-**Location:** `main.go` -> `main`
-**The Hack:**
-```go
-gameDir = strings.Trim(flag.Arg(0), "\"'")
-```
-**Origin:** Inspired by `UnRen.command` v0.8.2 (Bash version), which used a similar `${temp#\'}` pattern to handle this for macOS/Linux users. We adopted and modernized this for `unren-go` to ensure a smooth "drag and drop" experience across all platforms.
-
-We also applied this to the **Recovery Menu**, allowing it to accept arbitrary directory paths instead of just menu selections. This allows a user to "drag and drop" a folder directly into the script *after* it fails its initial detection.
+## 5. Drag-and-Drop Quote Stripping & Flexible CLI Flag Order (`main.go`)
+Positional paths and Recovery Menu inputs strip surrounding single/double quotes added by terminals during drag-and-drop. `reorderArgs` normalizes flag placement so `unren-go /path/to/game -e -d` and `unren-go -e -d /path/to/game` behave identically.
