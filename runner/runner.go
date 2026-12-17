@@ -70,11 +70,16 @@ func (r *Runner) findPython() (string, string, bool, error) {
 
 		// macOS .app bundles may place the binary at Contents/MacOS/python
 		if runtime.GOOS == "darwin" {
-			macExePath := filepath.Join(filepath.Dir(filepath.Dir(libDir)), "MacOS", "python")
-			if info, err := os.Stat(macExePath); err == nil && !info.IsDir() {
-				isPy3 := r.GameInfo.RenPyVersion != 7
-				pythonLib := r.findPythonLib(libDir)
-				return macExePath, pythonLib, isPy3, nil
+			for cur := libDir; cur != filepath.Dir(cur); cur = filepath.Dir(cur) {
+				if filepath.Base(cur) == "Contents" {
+					macExePath := filepath.Join(cur, "MacOS", "python")
+					if info, err := os.Stat(macExePath); err == nil && !info.IsDir() {
+						isPy3 := r.GameInfo.RenPyVersion != 7
+						pythonLib := r.findPythonLib(libDir)
+						return macExePath, pythonLib, isPy3, nil
+					}
+					break
+				}
 			}
 		}
 
@@ -160,20 +165,39 @@ func findSystemPython(renpyVersion int) (string, bool) {
 	if renpyVersion == 7 {
 		for _, name := range []string{"python2", "python2.7"} {
 			if path, err := exec.LookPath(name); err == nil {
-				return path, false
-			}
-		}
-	}
-	for _, name := range []string{"python3", "python"} {
-		if path, err := exec.LookPath(name); err == nil {
-			// Verify major version when using bare "python"
-			if name == "python" {
 				out, err := exec.Command(path, "-c", "import sys; print(sys.version_info[0])").Output()
 				if err == nil && strings.TrimSpace(string(out)) == "2" {
 					return path, false
 				}
 			}
-			return path, true
+		}
+	}
+	for _, name := range []string{"python3", "python"} {
+		if path, err := exec.LookPath(name); err == nil {
+			// Verify interpreter is runnable (skips broken Windows Store stubs) and meets unrpyc v2 >=3.9 requirement
+			out, err := exec.Command(path, "-c", "import sys; print('%d.%d' % sys.version_info[:2])").Output()
+			if err != nil {
+				continue
+			}
+			ver := strings.TrimSpace(string(out))
+			parts := strings.Split(ver, ".")
+			if len(parts) < 2 {
+				continue
+			}
+			if parts[0] == "2" {
+				return path, false
+			}
+			if parts[0] == "3" {
+				minor := 0
+				for _, ch := range parts[1] {
+					if ch >= '0' && ch <= '9' {
+						minor = minor*10 + int(ch-'0')
+					}
+				}
+				if minor >= 9 {
+					return path, true
+				}
+			}
 		}
 	}
 	return "", false
@@ -279,7 +303,7 @@ func (r *Runner) findPythonLib(pythonHome string) string {
 	return foundLib
 }
 
-// SetupTempDir creates an isolated temporary directory and extracts RPA scripts into it.
+// SetupTempDir creates an isolated temporary directory for embedded decompiler scripts.
 func (r *Runner) SetupTempDir() error {
 	if r.TempDir == "" {
 		tmpDir, err := os.MkdirTemp("", "unren-*")
@@ -288,23 +312,6 @@ func (r *Runner) SetupTempDir() error {
 		}
 		r.TempDir = tmpDir
 	}
-
-	rpatool, err := files.GetRPATool(r.IsPython3)
-	if err != nil {
-		return fmt.Errorf("failed to get rpatool: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(r.TempDir, "_rpatool.py"), rpatool, 0644); err != nil {
-		return fmt.Errorf("failed to write rpatool: %w", err)
-	}
-
-	rpaFallback, err := files.GetRPAFallback()
-	if err != nil {
-		return fmt.Errorf("failed to get rpa.py: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(r.TempDir, "_rpa.py"), rpaFallback, 0644); err != nil {
-		return fmt.Errorf("failed to write rpa.py: %w", err)
-	}
-
 	return nil
 }
 
@@ -343,6 +350,14 @@ func (r *Runner) getPythonEnv() []string {
 	// Only override PYTHONHOME when a bundled stdlib (encodings/) was actually verified.
 	if r.PythonLib != "" {
 		pythonHome := filepath.Dir(r.PythonExe)
+		if filepath.Base(pythonHome) == "MacOS" {
+			for cur := r.PythonLib; cur != filepath.Dir(cur); cur = filepath.Dir(cur) {
+				if filepath.Base(cur) == "lib" {
+					pythonHome = filepath.Dir(cur)
+					break
+				}
+			}
+		}
 		env = append(env, fmt.Sprintf("PYTHONHOME=%s", pythonHome))
 		paths = append(paths, pythonHome, r.PythonLib)
 	}
@@ -357,41 +372,6 @@ func (r *Runner) getPythonEnv() []string {
 	}
 
 	return env
-}
-
-// ExtractRPA extracts an RPA archive using the embedded rpatool (with rpa.py fallback).
-func (r *Runner) ExtractRPA(rpaPath string) error {
-	if r.TempDir == "" {
-		if err := r.SetupTempDir(); err != nil {
-			return err
-		}
-	}
-
-	rpatoolPath := filepath.Join(r.TempDir, "_rpatool.py")
-	rpaFallbackPath := filepath.Join(r.TempDir, "_rpa.py")
-	outputDir := filepath.Dir(rpaPath)
-	env := r.getPythonEnv()
-
-	cmd := exec.Command(r.PythonExe, "-O", rpatoolPath, "-x", rpaPath, "-o", outputDir)
-	cmd.Dir = outputDir
-	cmd.Env = env
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		fmt.Println("    Retrying with fallback extractor...")
-		cmd = exec.Command(r.PythonExe, rpaFallbackPath, rpaPath)
-		cmd.Dir = outputDir
-		cmd.Env = env
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("failed to extract RPA: %w", err)
-		}
-	}
-
-	return nil
 }
 
 // expectedSourcePath maps foo.rpyc -> foo.rpy and foo.rpymc -> foo.rpym.
@@ -414,6 +394,9 @@ func (r *Runner) DecompileAllRPYC(force bool) (*DecompileResult, error) {
 	unrpycPath := filepath.Join(r.TempDir, "unrpyc.py")
 	env := r.getPythonEnv()
 	gameDir := r.GameInfo.GameDir
+	if resolved, err := filepath.EvalSymlinks(gameDir); err == nil {
+		gameDir = resolved
+	}
 
 	res := &DecompileResult{}
 	var pending []string
@@ -488,16 +471,19 @@ func (r *Runner) DecompileAllRPYC(force bool) (*DecompileResult, error) {
 
 		batchFailures := 0
 		outStr := string(output)
+		failedSet := parseUnrpycFailures(outStr, batch, gameDir)
+		// If unrpyc crashed/exited non-zero without attributing specific files, fail the whole batch
+		// so --force --clean never deletes .rpyc files against stale .rpy files.
+		batchCrashed := cmdErr != nil && len(failedSet) == 0
 		for _, compiledPath := range batch {
 			srcPath := expectedSourcePath(compiledPath)
 			_, statErr := os.Stat(srcPath)
-			failedInLog := cmdErr != nil && strings.Contains(outStr, filepath.Base(compiledPath)) &&
-				(strings.Contains(strings.ToLower(outStr), "error") || strings.Contains(strings.ToLower(outStr), "failed"))
+			failedInLog := batchCrashed || failedSet[compiledPath]
 			if statErr == nil && !failedInLog {
 				res.Success++
 				res.Cleanable = append(res.Cleanable, compiledPath)
 			} else {
-				fmt.Printf("    - Failed to decompile \"%s\": %s not created or overwrite failed.\n", filepath.Base(compiledPath), filepath.Base(srcPath))
+				fmt.Printf("    - Failed to decompile \"%s\": %s not created or decompilation reported an error.\n", filepath.Base(compiledPath), filepath.Base(srcPath))
 				res.Failed++
 				batchFailures++
 			}
@@ -509,4 +495,116 @@ func (r *Runner) DecompileAllRPYC(force bool) (*DecompileResult, error) {
 	}
 
 	return res, nil
+}
+
+// parseUnrpycFailures scans unrpyc output (even when unrpyc exits 0) to detect
+// per-file decompilation failures so -f -c never deletes .rpyc files on stale .rpy hits.
+func parseUnrpycFailures(outStr string, batch []string, gameDir string) map[string]bool {
+	failed := make(map[string]bool)
+	if outStr == "" {
+		return failed
+	}
+	lowerOut := strings.ToLower(outStr)
+	hasAnyErr := strings.Contains(lowerOut, "error") ||
+		strings.Contains(lowerOut, "exception") ||
+		strings.Contains(lowerOut, "traceback") ||
+		strings.Contains(lowerOut, "failed")
+	if !hasAnyErr {
+		return failed
+	}
+
+	baseCount := make(map[string]int, len(batch))
+	resolvedMap := make(map[string]string, len(batch))
+	for _, p := range batch {
+		baseCount[filepath.Base(p)]++
+		if rp, err := filepath.EvalSymlinks(p); err == nil {
+			resolvedMap[p] = rp
+		}
+	}
+
+	matchPath := func(text, p string) bool {
+		if containsPathToken(text, p) {
+			return true
+		}
+		if rp := resolvedMap[p]; rp != "" && rp != p && containsPathToken(text, rp) {
+			return true
+		}
+		if rel, err := filepath.Rel(gameDir, p); err == nil && rel != "" && containsPathToken(text, rel) {
+			return true
+		}
+		base := filepath.Base(p)
+		if baseCount[base] == 1 && containsPathToken(text, base) {
+			return true
+		}
+		return false
+	}
+
+	lines := strings.Split(outStr, "\n")
+	activeFile := ""
+	for _, line := range lines {
+		// Track the most recently announced file being decompiled (handles long tracebacks)
+		if strings.Contains(line, "Decompiling ") || strings.Contains(line, "Error while decompiling ") {
+			activeFile = ""
+			for _, p := range batch {
+				if matchPath(line, p) {
+					activeFile = p
+					break
+				}
+			}
+		}
+		lowerLine := strings.ToLower(line)
+		isErrLine := strings.Contains(lowerLine, "error") ||
+			strings.Contains(lowerLine, "exception") ||
+			strings.Contains(lowerLine, "traceback") ||
+			strings.Contains(lowerLine, "failed")
+		if !isErrLine {
+			continue
+		}
+		matchedAny := false
+		for _, p := range batch {
+			if matchPath(line, p) {
+				failed[p] = true
+				matchedAny = true
+			}
+		}
+		if !matchedAny && activeFile != "" {
+			failed[activeFile] = true
+		}
+	}
+	return failed
+}
+
+// containsPathToken matches token in text only on path/delimiter boundaries so
+// "extra_a.rpyc" never falsely matches "a.rpyc".
+func containsPathToken(text, token string) bool {
+	if token == "" {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(text[start:], token)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		end := abs + len(token)
+		leftOK := abs == 0 || isPathBoundary(text[abs-1], true)
+		rightOK := end == len(text) || isPathBoundary(text[end], false)
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+	}
+}
+
+func isPathBoundary(b byte, left bool) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '\'', '"', '(', ')', '[', ']', ',', ';', ':':
+		return true
+	case '/', '\\':
+		return left
+	case '.':
+		return !left
+	}
+	return false
 }

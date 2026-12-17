@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,8 +77,16 @@ func DetectGame(dir string) (*GameInfo, error) {
 
 	info.HasRenPy = utils.DirExists(filepath.Join(info.RootDir, "renpy"))
 	info.RenPyVersion = detectRenPyVersion(info)
-	info.RPAFiles, _ = utils.FindFilesWithExtension(info.GameDir, ".rpa")
-	info.RPYCFiles, _ = utils.FindFilesWithExtensions(info.GameDir, ".rpyc", ".rpymc")
+	rpaFiles, err := utils.FindFilesWithExtension(info.GameDir, ".rpa")
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan %s for .rpa files: %w", info.GameDir, err)
+	}
+	rpycFiles, err := utils.FindFilesWithExtensions(info.GameDir, ".rpyc", ".rpymc")
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan %s for .rpyc files: %w", info.GameDir, err)
+	}
+	info.RPAFiles = rpaFiles
+	info.RPYCFiles = rpycFiles
 
 	return info, nil
 }
@@ -87,14 +96,18 @@ func detectRenPyVersion(info *GameInfo) int {
 	if info.HasLib {
 		entries, err := os.ReadDir(info.LibDir)
 		if err == nil {
+			foundPy2 := false
 			for _, entry := range entries {
 				name := strings.ToLower(entry.Name())
 				if strings.Contains(name, "py3") || strings.Contains(name, "python3") {
 					return 8
 				}
 				if strings.Contains(name, "py2") || strings.Contains(name, "python2") {
-					return 7
+					foundPy2 = true
 				}
+			}
+			if foundPy2 {
+				return 7
 			}
 		}
 	}

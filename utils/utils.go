@@ -76,6 +76,9 @@ func FindFilesWithExtensions(dir string, exts ...string) ([]string, error) {
 		allowed[ext] = true
 	}
 
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 	var matched []string
 	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {

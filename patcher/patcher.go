@@ -54,7 +54,26 @@ func (p *Patcher) EnableConsole() error {
 }
 
 // EnableQuickSave creates unren-quick.rpy to enable quick save/load hotkeys.
+func validateKeyName(k string) error {
+	if k == "" || len(k) > 64 {
+		return fmt.Errorf("invalid key name %q", k)
+	}
+	for _, r := range k {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlphaNum && r != '_' && r != '+' && r != '-' {
+			return fmt.Errorf("invalid character in key name %q", k)
+		}
+	}
+	return nil
+}
+
 func (p *Patcher) EnableQuickSave() error {
+	if err := validateKeyName(p.config.QuickSaveKey); err != nil {
+		return err
+	}
+	if err := validateKeyName(p.config.QuickLoadKey); err != nil {
+		return err
+	}
 	data := files.QuickSaveConfig{
 		QuickSaveKey: p.config.QuickSaveKey,
 		QuickLoadKey: p.config.QuickLoadKey,
@@ -137,7 +156,9 @@ func (p *Patcher) removeIfExists(path string) error {
 func (p *Patcher) writeFile(filename string, content []byte) error {
 	path := filepath.Join(p.gameDir, filename)
 
-	_ = p.removeIfExists(path)
+	if err := p.removeIfExists(path); err != nil {
+		return err
+	}
 
 	if err := os.WriteFile(path, content, 0644); err != nil {
 		return fmt.Errorf("failed to write %s: %w", filename, err)

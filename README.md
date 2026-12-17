@@ -4,7 +4,7 @@ Cross-platform Ren'Py game utility ported from [UnRen 1.0.11d](https://f95zone.t
 
 ## Features
 
-- **RPA Extraction**: Extract `.rpa` archives (RPA-2.0, RPA-3.0, RPA-3.2)
+- **RPA Extraction**: Native Go `.rpa` extractor (RPA-2.0, RPA-3.0, RPA-3.2; no Python required)
 - **RPYC/RPYMC Decompilation**: Batch-decompile `.rpyc` and `.rpymc` files via embedded `unrpyc` (Python 2 and Python 3)
 - **Enable Console**: Developer console (`SHIFT+O`) and dev menu (`SHIFT+D`)
 - **Quick Save/Load**: Configurable hotkeys (`F5`/`F9` by default)
@@ -64,8 +64,12 @@ Run with flags to execute actions directly:
 
 ## License
 
-MIT License
+UnRen-Go is licensed under the [BSD Zero Clause License (0BSD)](LICENSE).
+
+Third-party components bundled in this repository (`unrpyc` under the BSD Zero Clause License (0BSD) and `codegen.py` under the BSD 3-Clause License) retain their respective licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## Credits
 
-- [Sam](https://f95zone.to/members/sam.7899/) from F95Zone Community.
+- [Sam](https://f95zone.to/members/sam.7899/) — original UnRen.bat utility
+- [CensoredUsername](https://github.com/CensoredUsername/unrpyc), Yuri K. Schlesner, and Jackmcbarn — `unrpyc`
+- Armin Ronacher — `codegen.py`

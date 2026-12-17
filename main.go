@@ -13,6 +13,7 @@ import (
 
 	"github.com/unren/unren-go/detector"
 	"github.com/unren/unren-go/patcher"
+	"github.com/unren/unren-go/rpa"
 	"github.com/unren/unren-go/runner"
 	"github.com/unren/unren-go/utils"
 )
@@ -94,7 +95,13 @@ func run(rawArgs []string) int {
 	fs.BoolVar(&force, "f", false, "Overwrite existing decompiled files (short)")
 
 	// Reorder args so flags placed after the game path (e.g. `unren-go /path --console`) are still parsed.
-	if err := fs.Parse(reorderArgs(rawArgs)); err != nil {
+	reordered, err := reorderArgs(rawArgs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		fs.Usage()
+		return 2
+	}
+	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
@@ -106,7 +113,12 @@ func run(rawArgs []string) int {
 		return 0
 	}
 
-	if fs.NArg() > 0 {
+	if fs.NArg() > 1 {
+		fmt.Fprintf(os.Stderr, "unexpected extra arguments: %s\n", strings.Join(fs.Args()[1:], " "))
+		fs.Usage()
+		return 2
+	}
+	if fs.NArg() == 1 {
 		gameDir = strings.Trim(fs.Arg(0), "\"'")
 	} else {
 		gameDir = "."
@@ -129,7 +141,11 @@ func run(rawArgs []string) int {
 
 		if automationMode || isHeadless() {
 			fmt.Fprintln(os.Stderr)
-			fmt.Fprintf(os.Stderr, "   ! Error: Cannot locate game files, unable to continue.\n")
+			if _, isNotFound := err.(*detector.GameNotFoundError); isNotFound {
+				fmt.Fprintf(os.Stderr, "   ! Error: Cannot locate game files, unable to continue.\n")
+			} else {
+				fmt.Fprintf(os.Stderr, "   ! Error: %v\n", err)
+			}
 			fmt.Fprintf(os.Stderr, "     Path: %s\n", gameDir)
 			if !automationMode {
 				fmt.Fprintln(os.Stderr, "     Non-interactive environment detected; pass CLI flags (e.g. --all /path/to/game).")
@@ -155,12 +171,6 @@ func run(rawArgs []string) int {
 		}
 		fmt.Println()
 
-		cleanedPath := strings.Trim(option, "\"'")
-		if cleanedPath != "" && utils.DirExists(cleanedPath) {
-			gameDir = cleanedPath
-			continue
-		}
-
 		switch option {
 		case "1":
 			newDir := browseDirectory(gameDir)
@@ -175,11 +185,17 @@ func run(rawArgs []string) int {
 			return 0
 		case "3":
 			return 0
-		default:
-			fmt.Printf("   ! Invalid option: %s\n", option)
-			fmt.Println("     Please enter 1, 2, 3, or a valid path.")
+		}
+
+		cleanedPath := strings.Trim(option, "\"'")
+		if cleanedPath != "" && utils.DirExists(cleanedPath) {
+			gameDir = cleanedPath
 			continue
 		}
+
+		fmt.Printf("   ! Invalid option: %s\n", option)
+		fmt.Println("     Please enter 1, 2, 3, or a valid path.")
+		continue
 	}
 
 	printGameInfo(game)
@@ -288,7 +304,7 @@ func run(rawArgs []string) int {
 
 // reorderArgs moves flag tokens before positional arguments so Go's flag package
 // accepts both `unren-go -e /path` and `unren-go /path -e`.
-func reorderArgs(args []string) []string {
+func reorderArgs(args []string) ([]string, error) {
 	valueFlags := map[string]bool{
 		"--quicksave-key": true,
 		"-quicksave-key":  true,
@@ -297,23 +313,32 @@ func reorderArgs(args []string) []string {
 	}
 
 	var flags, positional []string
+	sawDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			sawDoubleDash = true
 			positional = append(positional, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			flags = append(flags, arg)
-			if valueFlags[arg] && i+1 < len(args) {
+			if valueFlags[arg] {
+				if i+1 >= len(args) {
+					return nil, fmt.Errorf("flag needs an argument: %s", arg)
+				}
+				flags = append(flags, arg, args[i+1])
 				i++
-				flags = append(flags, args[i])
+			} else {
+				flags = append(flags, arg)
 			}
 		} else {
 			positional = append(positional, arg)
 		}
 	}
-	return append(flags, positional...)
+	if sawDoubleDash {
+		flags = append(flags, "--")
+	}
+	return append(flags, positional...), nil
 }
 
 func isHeadless() bool {
@@ -385,14 +410,6 @@ func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
 		return true
 	}
 
-	r, err := runner.NewRunner(game)
-	if err != nil {
-		fmt.Printf("    ! Failed to find Python interpreter: %v\n", err)
-		fmt.Println("      RPA extraction requires the game's bundled Python interpreter or Python on PATH.")
-		return false
-	}
-	defer r.Cleanup()
-
 	fmt.Println("  Extracting RPA archives...")
 	fmt.Println()
 
@@ -405,7 +422,7 @@ func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
 		}
 		fmt.Printf("    + Unpacking \"%s\" - %s\n", relPath, sizeStr)
 
-		if err := r.ExtractRPA(rpaPath); err != nil {
+		if err := rpa.Extract(rpaPath, filepath.Dir(rpaPath)); err != nil {
 			fmt.Printf("    ! Failed to extract %s: %v\n", relPath, err)
 			totalErrors++
 		}
@@ -426,6 +443,7 @@ func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
 					cleaned++
 				} else {
 					fmt.Printf("    ! Failed to remove %s: %v\n", filepath.Base(rpaPath), err)
+					totalErrors++
 				}
 			}
 			fmt.Printf("    Removed %d .rpa file(s).\n", cleaned)
@@ -435,6 +453,9 @@ func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
 	// Refresh compiled script list so chained `-e -d` / `--all` sees newly extracted files.
 	if found, err := utils.FindFilesWithExtensions(game.GameDir, ".rpyc", ".rpymc"); err == nil {
 		game.RPYCFiles = found
+	} else {
+		fmt.Printf("    ! Failed to refresh .rpyc list: %v\n", err)
+		totalErrors++
 	}
 
 	return totalErrors == 0
@@ -490,6 +511,7 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 		fmt.Println(strings.Join(parts, ", "))
 	}
 
+	cleanErrors := 0
 	if clean && res.Failed == 0 {
 		fmt.Println()
 		fmt.Println("  Cleaning up RPYC files...")
@@ -499,6 +521,7 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 				cleaned++
 			} else {
 				fmt.Printf("    ! Failed to remove %s: %v\n", filepath.Base(rpycPath), err)
+				cleanErrors++
 			}
 		}
 		fmt.Printf("    Removed %d .rpyc/.rpymc file(s).\n", cleaned)
@@ -507,7 +530,7 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 		fmt.Printf("  ! Skipping cleanup because %d files failed to decompile.\n", res.Failed)
 	}
 
-	return res.Failed == 0
+	return res.Failed == 0 && cleanErrors == 0
 }
 
 func handleEnableConsole(game *detector.GameInfo, cfg *patcher.Config) bool {

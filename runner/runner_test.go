@@ -64,3 +64,68 @@ func TestGetPythonEnvDeduplicatesAndRespectsPythonLib(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUnrpycFailuresBoundaryAndMultiLineTraceback(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.rpyc")
+	extraA := filepath.Join(dir, "extra_a.rpyc")
+	for _, f := range []string{a, extraA} {
+		if err := os.WriteFile(f, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	output := strings.Join([]string{
+		"Decompiling " + extraA + " to " + filepath.Join(dir, "extra_a.rpy") + "...",
+		"Traceback (most recent call last):",
+		"  File 'unrpyc.py', line 10, in decompile_rpyc",
+		"  File 'decompiler/__init__.py', line 20, in pprint",
+		"  File 'decompiler/ast.py', line 30, in visit",
+		"ValueError: synthetic failure",
+		"Error while decompiling " + extraA + ":",
+	}, "\n")
+
+	failed := parseUnrpycFailures(output, []string{a, extraA}, dir)
+	if failed[a] {
+		t.Fatalf("a.rpyc must not be marked failed when only extra_a.rpyc failed")
+	}
+	if !failed[extraA] {
+		t.Fatalf("extra_a.rpyc should be marked failed across >2-line traceback")
+	}
+}
+
+func TestDecompileAllRPYCCrashDoesNotMarkCleanable(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "game")
+	if err := os.MkdirAll(gameDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rpyc := filepath.Join(gameDir, "script.rpyc")
+	rpy := filepath.Join(gameDir, "script.rpy")
+	if err := os.WriteFile(rpyc, []byte("fake"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rpy, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	crashPy := filepath.Join(root, "fake_python.sh")
+	if err := os.WriteFile(crashPy, []byte("#!/bin/sh\necho 'SyntaxError: boom' >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &Runner{
+		GameInfo:  &detector.GameInfo{RootDir: root, GameDir: gameDir, RPYCFiles: []string{rpyc}},
+		PythonExe: crashPy,
+		IsPython3: true,
+	}
+	defer r.Cleanup()
+
+	res, _ := r.DecompileAllRPYC(true)
+	if len(res.Cleanable) != 0 {
+		t.Fatalf("expected 0 cleanable files on python crash, got %d", len(res.Cleanable))
+	}
+	if res.Failed != 1 {
+		t.Fatalf("expected 1 failed file on python crash, got %d", res.Failed)
+	}
+}

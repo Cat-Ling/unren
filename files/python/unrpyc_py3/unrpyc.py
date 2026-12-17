@@ -22,7 +22,7 @@
 
 
 __title__ = "Unrpyc"
-__version__ = 'v2.0.2'
+__version__ = 'v2.0.3'
 __url__ = "https://github.com/CensoredUsername/unrpyc"
 
 
@@ -39,9 +39,11 @@ try:
     # or broken. So test if it's available, and then actually use it by creating a Lock
     # because it lazily loads its C-backend and that might be missing.
     from multiprocessing import Lock, Pool, cpu_count, current_process, freeze_support
+    import _multiprocessing
     Lock()
 
 except ImportError:
+    traceback.print_exc(file=sys.stdout)
     print("The multiprocessing module is not available or broken! Proceeding with single threaded "
           "decompilation. This will be slow.\n")
 

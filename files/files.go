@@ -13,13 +13,10 @@ import (
 //go:embed rpy/*.rpy rpy/*.tmpl
 var rpyFiles embed.FS
 
-//go:embed python/rpatool.py python/rpatool_py2.py python/rpa.py
-var rpaScripts embed.FS
-
-//go:embed python/unrpyc_py3/*
+//go:embed python/unrpyc_py3/*.py
 var unrpycPy3 embed.FS
 
-//go:embed python/unrpyc_py2/*
+//go:embed python/unrpyc_py2/*.py
 var unrpycPy2 embed.FS
 
 // GetRPYContent returns the content of a static RPY file.
@@ -66,20 +63,6 @@ var RPYFiles = struct {
 	Quick:    "unren-quick.rpy.tmpl",
 	Skip:     "unren-skip.rpy",
 	Rollback: "unren-rollback.rpy",
-}
-
-// GetRPATool returns the rpatool Python script content.
-// If python3 is true, returns the Python 3 version; otherwise Python 2.
-func GetRPATool(python3 bool) ([]byte, error) {
-	if python3 {
-		return rpaScripts.ReadFile("python/rpatool.py")
-	}
-	return rpaScripts.ReadFile("python/rpatool_py2.py")
-}
-
-// GetRPAFallback returns the simple rpa.py fallback extractor.
-func GetRPAFallback() ([]byte, error) {
-	return rpaScripts.ReadFile("python/rpa.py")
 }
 
 // ExtractUnrpyc extracts the unrpyc decompiler files to the specified directory.

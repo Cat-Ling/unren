@@ -42,3 +42,18 @@ func TestPatcherAllFilesAndQuickSaveKeymapList(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateKeyName(t *testing.T) {
+	valid := []string{"K_F5", "K_F9", "shift_K_s", "ctrl_K_F5", "a", "K_PLUS", "alt_K_1"}
+	for _, k := range valid {
+		if err := validateKeyName(k); err != nil {
+			t.Errorf("expected valid key %q, got error: %v", k, err)
+		}
+	}
+	invalid := []string{"", "K_F5 ", "K_F5' + os.system('id')", "K_F5{bad}", "K_F5\n", "K_F5;"}
+	for _, k := range invalid {
+		if err := validateKeyName(k); err == nil {
+			t.Errorf("expected error for invalid key %q, got nil", k)
+		}
+	}
+}
