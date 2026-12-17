@@ -1,4 +1,4 @@
-// Package rpa extracts Ren'Py RPA-2.0, RPA-3.0, and RPA-3.2 archives in pure Go.
+// Package rpa extracts and lists Ren'Py RPA-2.0, RPA-3.0, RPA-3.2, and RPA-4.0 archives in pure Go.
 // All offsets, lengths, paths, and index bounds are validated before writing to disk.
 package rpa
 
@@ -46,7 +46,30 @@ type Chunk struct {
 // Entry is a validated file entry inside an RPA archive.
 type Entry struct {
 	Name   string
+	Sealed bool
+	SHA256 string
 	Chunks []Chunk
+}
+
+// ExtractOptions configures optional archive extraction behavior.
+type ExtractOptions struct {
+	// Key is an optional 32-byte ChaCha20 key for decrypting sealed RPA-4.0 archives.
+	Key []byte
+}
+
+// ListEntry describes one archive member returned by List.
+type ListEntry struct {
+	Name   string
+	Size   int64
+	Sealed bool
+	SHA256 string
+}
+
+// ArchiveList holds validated metadata for an archive without extracting any files.
+type ArchiveList struct {
+	Version string
+	Size    int64
+	Entries []ListEntry
 }
 
 // Archive represents a parsed and pre-validated RPA archive.
@@ -59,49 +82,109 @@ type Archive struct {
 // Extract validates and extracts all files from rpaPath into outDir.
 // If any header, index, offset, length, or path check fails, no files are written.
 func Extract(rpaPath, outDir string) error {
-	lstatInfo, err := os.Lstat(rpaPath)
-	if err != nil {
-		return fmt.Errorf("stat archive: %w", err)
-	}
-	if lstatInfo.IsDir() {
-		return fmt.Errorf("archive path is a directory: %s", rpaPath)
-	}
-	if !lstatInfo.Mode().IsRegular() && lstatInfo.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("archive path is not a regular file (%s): %s", lstatInfo.Mode().Type(), rpaPath)
-	}
-	if lstatInfo.Mode()&os.ModeSymlink != 0 {
-		resolved, statErr := os.Stat(rpaPath)
-		if statErr != nil {
-			return fmt.Errorf("stat archive target: %w", statErr)
-		}
-		if !resolved.Mode().IsRegular() {
-			return fmt.Errorf("archive symlink target is not a regular file (%s): %s", resolved.Mode().Type(), rpaPath)
-		}
-	}
+	return ExtractWithOptions(rpaPath, outDir, ExtractOptions{})
+}
 
-	f, err := os.Open(rpaPath)
+// List validates and returns the file listing of rpaPath without writing any files.
+func List(rpaPath string) (*ArchiveList, error) {
+	f, archiveSize, err := openRegularArchive(rpaPath)
 	if err != nil {
-		return fmt.Errorf("open archive: %w", err)
+		return nil, err
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
+	archive, err := parseArchive(f, archiveSize)
 	if err != nil {
-		return fmt.Errorf("stat archive: %w", err)
+		return nil, err
 	}
-	if info.IsDir() {
-		return fmt.Errorf("archive path is a directory: %s", rpaPath)
+
+	entries := make([]ListEntry, len(archive.Entries))
+	for i, e := range archive.Entries {
+		var size int64
+		for _, ch := range e.Chunks {
+			if ch.Length < 0 || ch.Length > math.MaxInt64-size {
+				return nil, fmt.Errorf("entry %q has invalid or overflowing size", e.Name)
+			}
+			size += ch.Length
+		}
+		if e.Sealed && size >= rpa4MemberHdrBytes {
+			size -= rpa4MemberHdrBytes
+		}
+		entries[i] = ListEntry{
+			Name:   e.Name,
+			Size:   size,
+			Sealed: e.Sealed,
+			SHA256: e.SHA256,
+		}
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("archive path is not a regular file (%s): %s", info.Mode().Type(), rpaPath)
+	return &ArchiveList{
+		Version: archive.Version,
+		Size:    archive.Size,
+		Entries: entries,
+	}, nil
+}
+
+// ExtractWithOptions validates and extracts all files from rpaPath into outDir.
+// If any header, index, offset, length, or path check fails, no files are written.
+func ExtractWithOptions(rpaPath, outDir string, opts ExtractOptions) error {
+	f, archiveSize, err := openRegularArchive(rpaPath)
+	if err != nil {
+		return err
 	}
-	archiveSize := info.Size()
+	defer f.Close()
 
 	archive, err := parseArchive(f, archiveSize)
 	if err != nil {
 		return err
 	}
+	return extractParsedArchive(f, archive, outDir, opts)
+}
 
+func openRegularArchive(rpaPath string) (*os.File, int64, error) {
+	lstatInfo, err := os.Lstat(rpaPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("stat archive: %w", err)
+	}
+	if lstatInfo.IsDir() {
+		return nil, 0, fmt.Errorf("archive path is a directory: %s", rpaPath)
+	}
+	if !lstatInfo.Mode().IsRegular() && lstatInfo.Mode()&os.ModeSymlink == 0 {
+		return nil, 0, fmt.Errorf("archive path is not a regular file (%s): %s", lstatInfo.Mode().Type(), rpaPath)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		resolved, statErr := os.Stat(rpaPath)
+		if statErr != nil {
+			return nil, 0, fmt.Errorf("stat archive target: %w", statErr)
+		}
+		if !resolved.Mode().IsRegular() {
+			return nil, 0, fmt.Errorf("archive symlink target is not a regular file (%s): %s", resolved.Mode().Type(), rpaPath)
+		}
+	}
+
+	f, err := os.Open(rpaPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open archive: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("stat archive: %w", err)
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("archive path is a directory: %s", rpaPath)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("archive path is not a regular file (%s): %s", info.Mode().Type(), rpaPath)
+	}
+	archiveSize := info.Size()
+
+	return f, archiveSize, nil
+}
+
+func extractParsedArchive(f *os.File, archive *Archive, outDir string, opts ExtractOptions) error {
+	archiveSize := archive.Size
 	absOutDir, err := filepath.Abs(outDir)
 	if err != nil {
 		return fmt.Errorf("resolve output directory: %w", err)
@@ -111,6 +194,7 @@ func Extract(rpaPath, outDir string) error {
 	// existing non-regular targets, and total extraction budget before writing any bytes.
 	destPaths := make([]string, len(archive.Entries))
 	fileSet := make(map[string]struct{}, len(archive.Entries))
+	lowerFileSet := make(map[string]struct{}, len(archive.Entries))
 	dirSet := make(map[string]struct{})
 	lowerDirSet := make(map[string]struct{})
 	var totalBytes int64
@@ -121,11 +205,16 @@ func Extract(rpaPath, outDir string) error {
 		if err != nil {
 			return err
 		}
+		lowerDest := strings.ToLower(dest)
 		if _, dup := fileSet[dest]; dup {
 			return fmt.Errorf("duplicate normalized destination path in archive: %q", entry.Name)
 		}
+		if _, dup := lowerFileSet[lowerDest]; dup {
+			return fmt.Errorf("case-insensitive duplicate destination path in archive: %q", entry.Name)
+		}
 		destPaths[i] = dest
 		fileSet[dest] = struct{}{}
+		lowerFileSet[lowerDest] = struct{}{}
 		for p := filepath.Dir(dest); p != absOutDir && p != filepath.Dir(p); p = filepath.Dir(p) {
 			dirSet[p] = struct{}{}
 			lowerDirSet[strings.ToLower(p)] = struct{}{}
@@ -164,12 +253,27 @@ func Extract(rpaPath, outDir string) error {
 		}
 	}
 
+	hasSealed := false
+	for _, entry := range archive.Entries {
+		if entry.Sealed {
+			hasSealed = true
+			if len(opts.Key) != chacha20KeySize {
+				return fmt.Errorf("sealed RPA-4.0 archive requires a 32-byte --rpa-key (64 hex chars)")
+			}
+		}
+	}
+	if hasSealed {
+		if err := verifySealedKeySanity(f, archive.Entries, opts.Key); err != nil {
+			return err
+		}
+	}
+
 	if err := os.MkdirAll(absOutDir, 0755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
 
 	for i, entry := range archive.Entries {
-		if err := extractEntry(f, absOutDir, destPaths[i], entry); err != nil {
+		if err := extractEntry(f, absOutDir, destPaths[i], entry, opts.Key); err != nil {
 			return fmt.Errorf("extract %q: %w", entry.Name, err)
 		}
 	}
@@ -194,6 +298,18 @@ func maxExtractBudget(archiveSize int64) int64 {
 func parseArchive(f *os.File, archiveSize int64) (*Archive, error) {
 	if archiveSize < 16 {
 		return nil, errors.New("file too small to be a valid RPA archive")
+	}
+
+	// Check binary sealed RPA-4.0 header before line-scanning (header is raw uint64be offsets).
+	if archiveSize >= rpa4HeaderSize {
+		var peek [rpa4LegacyHdrSize]byte
+		n, readErr := f.ReadAt(peek[:], 0)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("read RPA header: %w", readErr)
+		}
+		if n >= rpa4HeaderSize && isRPA4SealedHeader(peek[:n], archiveSize) {
+			return parseSealedRPA4(f, peek[:rpa4HeaderSize], archiveSize)
+		}
 	}
 
 	// Read bounded header line
@@ -227,6 +343,18 @@ func parseArchive(f *os.File, archiveSize int64) (*Archive, error) {
 			v, err := strconv.ParseUint(stripHexPrefix(sub), 16, 64)
 			if err != nil {
 				return nil, fmt.Errorf("invalid RPA-3.0 key %q: %w", sub, err)
+			}
+			key ^= v
+		}
+	case "RPA-4.0":
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("invalid RPA-4.0 header fields: %d", len(fields))
+		}
+		useKey = true
+		for _, sub := range fields[2:] {
+			v, err := strconv.ParseUint(stripHexPrefix(sub), 16, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid RPA-4.0 key %q: %w", sub, err)
 			}
 			key ^= v
 		}
@@ -535,7 +663,7 @@ func ensureNoSymlinks(absOutDir, destPath string) error {
 	return nil
 }
 
-func extractEntry(src *os.File, absOutDir, destPath string, entry Entry) error {
+func extractEntry(src *os.File, absOutDir, destPath string, entry Entry, key []byte) error {
 	if err := ensureNoSymlinks(absOutDir, destPath); err != nil {
 		return err
 	}
@@ -564,21 +692,31 @@ func extractEntry(src *os.File, absOutDir, destPath string, entry Entry) error {
 		return writeErr
 	}
 
-	for _, ch := range entry.Chunks {
-		if len(ch.Prefix) > 0 {
-			if _, err := dst.Write(ch.Prefix); err != nil {
-				return cleanupOnErr(err)
-			}
+	if entry.Sealed {
+		plain, err := readAndDecryptSealedMember(src, entry, key)
+		if err != nil {
+			return cleanupOnErr(err)
 		}
-		readLen := ch.Length - int64(len(ch.Prefix))
-		if readLen > 0 {
-			sr := io.NewSectionReader(src, ch.Offset, readLen)
-			written, err := io.CopyN(dst, sr, readLen)
-			if err != nil {
-				return cleanupOnErr(err)
+		if _, err := dst.Write(plain); err != nil {
+			return cleanupOnErr(err)
+		}
+	} else {
+		for _, ch := range entry.Chunks {
+			if len(ch.Prefix) > 0 {
+				if _, err := dst.Write(ch.Prefix); err != nil {
+					return cleanupOnErr(err)
+				}
 			}
-			if written != readLen {
-				return cleanupOnErr(fmt.Errorf("short read: wrote %d of %d bytes", written, readLen))
+			readLen := ch.Length - int64(len(ch.Prefix))
+			if readLen > 0 {
+				sr := io.NewSectionReader(src, ch.Offset, readLen)
+				written, err := io.CopyN(dst, sr, readLen)
+				if err != nil {
+					return cleanupOnErr(err)
+				}
+				if written != readLen {
+					return cleanupOnErr(fmt.Errorf("short read: wrote %d of %d bytes", written, readLen))
+				}
 			}
 		}
 	}

@@ -4,12 +4,15 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/unren/unren-go/detector"
 	"github.com/unren/unren-go/patcher"
@@ -22,8 +25,18 @@ var version = "0.0.6"
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
+var runCtx = context.Background()
+
 func main() {
-	os.Exit(run(os.Args[1:]))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	runCtx = ctx
+	code := run(os.Args[1:])
+	if ctx.Err() != nil {
+		fmt.Fprintln(os.Stderr, "\n  Interrupted.")
+		os.Exit(130)
+	}
+	os.Exit(code)
 }
 
 func run(rawArgs []string) int {
@@ -31,6 +44,8 @@ func run(rawArgs []string) int {
 		showVersion  bool
 		gameDir      string
 		extract      bool
+		listRPA      bool
+		rpaKeyHex    string
 		decompile    bool
 		console      bool
 		quicksave    bool
@@ -55,6 +70,7 @@ func run(rawArgs []string) int {
 
 		fmt.Fprintln(os.Stderr, "\nActions:")
 		fmt.Fprintln(os.Stderr, "  -e, --extract          Extract RPA packages")
+		fmt.Fprintln(os.Stderr, "  -l, --list             List contents of RPA packages without extracting")
 		fmt.Fprintln(os.Stderr, "  -d, --decompile        Decompile RPYC/RPYMC files")
 		fmt.Fprintln(os.Stderr, "  -a, --all              Perform ALL actions (extract, decompile, apply all patches)")
 
@@ -69,6 +85,7 @@ func run(rawArgs []string) int {
 		fmt.Fprintln(os.Stderr, "\nAdvanced:")
 		fmt.Fprintln(os.Stderr, "  -c, --clean            Remove source files (.rpa/.rpyc) after SUCCESSFUL extraction/decompilation")
 		fmt.Fprintln(os.Stderr, "  -f, --force            Overwrite existing .rpy/.rpym files during decompilation")
+		fmt.Fprintln(os.Stderr, "  --rpa-key HEX          64-hex-char ChaCha20 key for sealed RPA-4.0 archives")
 
 		fmt.Fprintln(os.Stderr, "\nExamples:")
 		fmt.Fprintf(os.Stderr, "  %s -e -d /path/to/game\n", filepath.Base(os.Args[0]))
@@ -79,6 +96,9 @@ func run(rawArgs []string) int {
 	fs.BoolVar(&showVersion, "v", false, "Show version (short)")
 	fs.BoolVar(&extract, "extract", false, "Extract RPA")
 	fs.BoolVar(&extract, "e", false, "Extract RPA (short)")
+	fs.BoolVar(&listRPA, "list", false, "List RPA contents")
+	fs.BoolVar(&listRPA, "l", false, "List RPA contents (short)")
+	fs.StringVar(&rpaKeyHex, "rpa-key", "", "Hex ChaCha20 key for sealed RPA-4.0 archives")
 	fs.BoolVar(&decompile, "decompile", false, "Decompile RPYC")
 	fs.BoolVar(&decompile, "d", false, "Decompile RPYC (short)")
 	fs.BoolVar(&all, "all", false, "Do everything")
@@ -129,7 +149,12 @@ func run(rawArgs []string) int {
 		QuickLoadKey: quickLoadKey,
 	}
 
-	automationMode := extract || decompile || console || quicksave || skip || rollback || all
+	rpaKey, keyErr := rpa.ParseHexKey(rpaKeyHex)
+	if keyErr != nil {
+		fmt.Fprintf(os.Stderr, "invalid --rpa-key: %v\n", keyErr)
+		return 2
+	}
+	automationMode := extract || listRPA || decompile || console || quicksave || skip || rollback || all
 
 	var game *detector.GameInfo
 	for {
@@ -202,15 +227,21 @@ func run(rawArgs []string) int {
 
 	if automationMode {
 		if all {
-			if !handleAllOptions(game, clean, force, patchCfg) {
+			if !handleAllOptionsWithKey(game, clean, force, patchCfg, rpaKey) {
 				return 1
 			}
 			return 0
 		}
 
 		ok := true
+		if listRPA {
+			if !handleListRPA(game) {
+				ok = false
+			}
+			fmt.Println()
+		}
 		if extract {
-			if !handleExtractRPA(game, clean) {
+			if !handleExtractRPAWithKey(game, clean, rpaKey) {
 				ok = false
 			}
 			fmt.Println()
@@ -310,6 +341,8 @@ func reorderArgs(args []string) ([]string, error) {
 		"-quicksave-key":  true,
 		"--quickload-key": true,
 		"-quickload-key":  true,
+		"--rpa-key":       true,
+		"-rpa-key":        true,
 	}
 
 	var flags, positional []string
@@ -404,7 +437,40 @@ func printMenu() {
 	fmt.Println()
 }
 
+func handleListRPA(game *detector.GameInfo) bool {
+	if !game.HasRPAFiles() {
+		fmt.Println("  There were no .rpa files to list.")
+		return true
+	}
+	totalErrors := 0
+	for _, rpaPath := range game.RPAFiles {
+		if runCtx.Err() != nil {
+			return false
+		}
+		relPath, _ := filepath.Rel(game.GameDir, rpaPath)
+		listing, err := rpa.List(rpaPath)
+		if err != nil {
+			fmt.Printf("    ! Failed to list %s: %v\n", relPath, err)
+			totalErrors++
+			continue
+		}
+		fmt.Printf("  Archive: %s (%s, %d file(s))\n", relPath, listing.Version, len(listing.Entries))
+		for _, e := range listing.Entries {
+			sealedTag := ""
+			if e.Sealed {
+				sealedTag = " [sealed]"
+			}
+			fmt.Printf("    %10s  %s%s\n", utils.FormatBytes(e.Size), e.Name, sealedTag)
+		}
+	}
+	return totalErrors == 0
+}
+
 func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
+	return handleExtractRPAWithKey(game, clean, nil)
+}
+
+func handleExtractRPAWithKey(game *detector.GameInfo, clean bool, key []byte) bool {
 	if !game.HasRPAFiles() {
 		fmt.Println("  There were no .rpa files to unpack.")
 		return true
@@ -422,7 +488,7 @@ func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
 		}
 		fmt.Printf("    + Unpacking \"%s\" - %s\n", relPath, sizeStr)
 
-		if err := rpa.Extract(rpaPath, filepath.Dir(rpaPath)); err != nil {
+		if err := rpa.ExtractWithOptions(rpaPath, filepath.Dir(rpaPath), rpa.ExtractOptions{Key: key}); err != nil {
 			fmt.Printf("    ! Failed to extract %s: %v\n", relPath, err)
 			totalErrors++
 		}
@@ -487,7 +553,7 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 	fmt.Println("  Searching for rpyc files...")
 	fmt.Println()
 
-	res, err := r.DecompileAllRPYC(force)
+	res, err := r.DecompileAllRPYCContext(runCtx, force)
 	if err != nil {
 		fmt.Printf("    ! Decompilation error: %v\n", err)
 		return false
@@ -600,7 +666,11 @@ func handleOptionsGroup1(game *detector.GameInfo, cfg *patcher.Config) bool {
 }
 
 func handleAllOptions(game *detector.GameInfo, clean bool, force bool, cfg *patcher.Config) bool {
-	ok := handleExtractRPA(game, clean)
+	return handleAllOptionsWithKey(game, clean, force, cfg, nil)
+}
+
+func handleAllOptionsWithKey(game *detector.GameInfo, clean bool, force bool, cfg *patcher.Config, rpaKey []byte) bool {
+	ok := handleExtractRPAWithKey(game, clean, rpaKey)
 	fmt.Println()
 	ok = handleDecompileRPYC(game, clean, force) && ok
 	fmt.Println()

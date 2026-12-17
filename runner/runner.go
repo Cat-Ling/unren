@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -387,6 +388,12 @@ func expectedSourcePath(compiledPath string) string {
 // DecompileAllRPYC decompiles all .rpyc and .rpymc files in the game directory.
 // It batches files per invocation for performance while verifying each output file individually.
 func (r *Runner) DecompileAllRPYC(force bool) (*DecompileResult, error) {
+	return r.DecompileAllRPYCContext(context.Background(), force)
+}
+
+// DecompileAllRPYCContext is like DecompileAllRPYC but terminates the Python subprocess
+// cleanly if ctx is canceled (e.g. on SIGINT/SIGTERM).
+func (r *Runner) DecompileAllRPYCContext(ctx context.Context, force bool) (*DecompileResult, error) {
 	if err := r.SetupUnrpyc(); err != nil {
 		return nil, fmt.Errorf("failed to setup unrpyc: %w", err)
 	}
@@ -464,10 +471,17 @@ func (r *Runner) DecompileAllRPYC(force bool) (*DecompileResult, error) {
 		}
 		args = append(args, batch...)
 
-		cmd := exec.Command(r.PythonExe, args...)
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		cmd := exec.CommandContext(ctx, r.PythonExe, args...)
+		configureProcessGroup(cmd)
 		cmd.Dir = gameDir
 		cmd.Env = env
 		output, cmdErr := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
 
 		batchFailures := 0
 		outStr := string(output)
