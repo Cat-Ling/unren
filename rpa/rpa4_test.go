@@ -306,3 +306,160 @@ func TestCaseInsensitiveFileToFileCollisionRejected(t *testing.T) {
 		t.Fatalf("expected case-insensitive duplicate error, got %v", err)
 	}
 }
+
+func TestSealedRPA4StreamingMultiChunkAndSlotUnseal(t *testing.T) {
+	key, _ := hex.DecodeString("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	slotKey, _ := hex.DecodeString("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")
+	nonce, _ := hex.DecodeString("0102030405060708090a0b0c")
+
+	// > 3 streaming chunks (200 KiB) to verify ChaCha20 block-counter continuity across chunks.
+	bigPlain := bytes.Repeat([]byte("0123456789abcdef"), 12800) // 204,800 bytes
+	// Sealed .rpyc member
+	slotPlain := []byte("slot-zlib-payload")
+	slotCT := make([]byte, len(slotPlain))
+	_ = chacha20XOR(slotCT, slotPlain, slotKey, nonce, 0)
+	slotBlob := append(append(append([]byte{}, rpycSlotMagic...), nonce...), slotCT...)
+	dataStart := uint32(len(rpycFileMagic) + 24)
+	var sealedRPYC bytes.Buffer
+	sealedRPYC.Write(rpycFileMagic)
+	var se [12]byte
+	binary.LittleEndian.PutUint32(se[0:4], 1)
+	binary.LittleEndian.PutUint32(se[4:8], dataStart)
+	binary.LittleEndian.PutUint32(se[8:12], uint32(len(slotBlob)))
+	sealedRPYC.Write(se[:])
+	sealedRPYC.Write(make([]byte, 12))
+	sealedRPYC.Write(slotBlob)
+
+	// CP1252 text and RPC1 zlib .rpyc (must not trigger false-positive wrong-key rejection).
+	cp1252Text := []byte("Caf\xe9 \x97 R\xe9sum\xe9\n")
+	var rpc1Buf bytes.Buffer
+	zw1 := zlib.NewWriter(&rpc1Buf)
+	_, _ = zw1.Write([]byte("legacy rpc1"))
+	_ = zw1.Close()
+
+	members := map[string][]byte{
+		"00credits.txt": cp1252Text,
+		"01legacy.rpyc": rpc1Buf.Bytes(),
+		"big.bin":       bigPlain,
+		"sealed.rpyc":   sealedRPYC.Bytes(),
+	}
+
+	var body bytes.Buffer
+	body.Write(make([]byte, rpa4HeaderSize))
+	entryMeta := make(map[string]any, len(members))
+	for name, plain := range members {
+		ct := make([]byte, len(plain))
+		if err := chacha20XOR(ct, plain, key, nonce, 0); err != nil {
+			t.Fatal(err)
+		}
+		blob := append(append(append([]byte{}, rpa4MemberMagic...), nonce...), ct...)
+		sum := sha256.Sum256(blob)
+		off := body.Len()
+		body.Write(blob)
+		entryMeta[name] = map[string]any{
+			"offset": off,
+			"length": len(blob),
+			"sha256": hex.EncodeToString(sum[:]),
+		}
+	}
+
+	rawJSON, _ := json.Marshal(map[string]any{"entries": entryMeta})
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write(rawJSON)
+	_ = zw.Close()
+
+	idxOff := uint64(body.Len())
+	body.Write(zbuf.Bytes())
+	body.Write(make([]byte, rpa4SignatureSize))
+	raw := body.Bytes()
+	copy(raw[:8], rpa4HeaderPrefix)
+	binary.BigEndian.PutUint64(raw[8:16], idxOff)
+	binary.BigEndian.PutUint64(raw[16:24], uint64(zbuf.Len()))
+
+	dir := t.TempDir()
+	rpaPath := filepath.Join(dir, "multi.rpa")
+	outDir := filepath.Join(dir, "out")
+	if err := os.WriteFile(rpaPath, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ExtractWithOptions(rpaPath, outDir, ExtractOptions{Key: key, SlotKey: slotKey}); err != nil {
+		t.Fatalf("ExtractWithOptions failed: %v", err)
+	}
+	gotBig, err := os.ReadFile(filepath.Join(outDir, "big.bin"))
+	if err != nil || !bytes.Equal(gotBig, bigPlain) {
+		t.Fatalf("big.bin mismatch (err=%v, len=%d)", err, len(gotBig))
+	}
+	gotRPYC, err := os.ReadFile(filepath.Join(outDir, "sealed.rpyc"))
+	if err != nil || !bytes.HasPrefix(gotRPYC, []byte("RENPY RPC2")) {
+		t.Fatalf("sealed.rpyc was not unsealed to RENPY RPC2 (err=%v)", err)
+	}
+	gotCP, err := os.ReadFile(filepath.Join(outDir, "00credits.txt"))
+	if err != nil || !bytes.Equal(gotCP, cp1252Text) {
+		t.Fatalf("00credits.txt mismatch (err=%v)", err)
+	}
+}
+
+func TestSealedRPA4PreFlightNoPartialWritesAndSchemaChecks(t *testing.T) {
+	key := bytes.Repeat([]byte{0x11}, 32)
+	nonce := bytes.Repeat([]byte{0x22}, 12)
+	makeBlob := func(plain []byte, tamper bool) ([]byte, string) {
+		ct := make([]byte, len(plain))
+		_ = chacha20XOR(ct, plain, key, nonce, 0)
+		blob := append(append(append([]byte{}, rpa4MemberMagic...), nonce...), ct...)
+		sum := sha256.Sum256(blob)
+		if tamper {
+			blob[len(blob)-1] ^= 0xff
+		}
+		return blob, hex.EncodeToString(sum[:])
+	}
+	b1, s1 := makeBlob([]byte("good"), false)
+	b2, s2 := makeBlob([]byte("bad"), true)
+	off1 := rpa4HeaderSize
+	off2 := off1 + len(b1)
+	rawJSON, _ := json.Marshal(map[string]any{
+		"entries": map[string]any{
+			"a_good.txt": map[string]any{"offset": off1, "length": len(b1), "sha256": s1},
+			"b_bad.txt":  map[string]any{"offset": off2, "length": len(b2), "sha256": s2},
+		},
+	})
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write(rawJSON)
+	_ = zw.Close()
+
+	var out bytes.Buffer
+	var hdr [rpa4HeaderSize]byte
+	copy(hdr[:8], rpa4HeaderPrefix)
+	binary.BigEndian.PutUint64(hdr[8:16], uint64(off2+len(b2)))
+	binary.BigEndian.PutUint64(hdr[16:24], uint64(zbuf.Len()))
+	out.Write(hdr[:])
+	out.Write(b1)
+	out.Write(b2)
+	out.Write(zbuf.Bytes())
+	out.Write(make([]byte, rpa4SignatureSize))
+
+	dir := t.TempDir()
+	rpaPath := filepath.Join(dir, "tampered.rpa")
+	outDir := filepath.Join(dir, "out")
+	_ = os.WriteFile(rpaPath, out.Bytes(), 0644)
+
+	if err := ExtractWithOptions(rpaPath, outDir, ExtractOptions{Key: key}); err == nil {
+		t.Fatal("expected sha256 mismatch error")
+	}
+	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+		t.Fatal("expected no output directory or partial files written when pre-flight digest check fails")
+	}
+
+	// Malformed JSON schemas must be rejected.
+	for name, payload := range map[string]string{
+		"missing_entries": `{"archive":"x"}`,
+		"missing_fields":  `{"entries":{"a.txt":{}}}`,
+		"duplicate_key":   `{"entries":{"a.txt":{"offset":24,"length":24},"a.txt":{"offset":24,"length":24}}}`,
+	} {
+		if _, err := decodeSealedIndexBounded([]byte(payload)); err == nil {
+			t.Fatalf("expected decodeSealedIndexBounded to reject %s", name)
+		}
+	}
+}

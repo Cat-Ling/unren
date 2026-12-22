@@ -46,6 +46,7 @@ func run(rawArgs []string) int {
 		extract      bool
 		listRPA      bool
 		rpaKeyHex    string
+		slotKeyHex   string
 		decompile    bool
 		console      bool
 		quicksave    bool
@@ -86,6 +87,7 @@ func run(rawArgs []string) int {
 		fmt.Fprintln(os.Stderr, "  -c, --clean            Remove source files (.rpa/.rpyc) after SUCCESSFUL extraction/decompilation")
 		fmt.Fprintln(os.Stderr, "  -f, --force            Overwrite existing .rpy/.rpym files during decompilation")
 		fmt.Fprintln(os.Stderr, "  --rpa-key HEX          64-hex-char ChaCha20 key for sealed RPA-4.0 archives")
+		fmt.Fprintln(os.Stderr, "  --slot-key HEX         64-hex-char ChaCha20 key for unsealing encrypted .rpyc/.rpymc slots")
 
 		fmt.Fprintln(os.Stderr, "\nExamples:")
 		fmt.Fprintf(os.Stderr, "  %s -e -d /path/to/game\n", filepath.Base(os.Args[0]))
@@ -99,6 +101,7 @@ func run(rawArgs []string) int {
 	fs.BoolVar(&listRPA, "list", false, "List RPA contents")
 	fs.BoolVar(&listRPA, "l", false, "List RPA contents (short)")
 	fs.StringVar(&rpaKeyHex, "rpa-key", "", "Hex ChaCha20 key for sealed RPA-4.0 archives")
+	fs.StringVar(&slotKeyHex, "slot-key", "", "Hex ChaCha20 key for sealed .rpyc/.rpymc slots")
 	fs.BoolVar(&decompile, "decompile", false, "Decompile RPYC")
 	fs.BoolVar(&decompile, "d", false, "Decompile RPYC (short)")
 	fs.BoolVar(&all, "all", false, "Do everything")
@@ -152,6 +155,11 @@ func run(rawArgs []string) int {
 	rpaKey, keyErr := rpa.ParseHexKey(rpaKeyHex)
 	if keyErr != nil {
 		fmt.Fprintf(os.Stderr, "invalid --rpa-key: %v\n", keyErr)
+		return 2
+	}
+	slotKey, slotKeyErr := rpa.ParseHexKey(slotKeyHex)
+	if slotKeyErr != nil {
+		fmt.Fprintf(os.Stderr, "invalid --slot-key: %v\n", slotKeyErr)
 		return 2
 	}
 	automationMode := extract || listRPA || decompile || console || quicksave || skip || rollback || all
@@ -227,7 +235,7 @@ func run(rawArgs []string) int {
 
 	if automationMode {
 		if all {
-			if !handleAllOptionsWithKey(game, clean, force, patchCfg, rpaKey) {
+			if !handleAllOptionsWithKeys(game, clean, force, patchCfg, rpaKey, slotKey) {
 				return 1
 			}
 			return 0
@@ -241,7 +249,7 @@ func run(rawArgs []string) int {
 			fmt.Println()
 		}
 		if extract {
-			if !handleExtractRPAWithKey(game, clean, rpaKey) {
+			if !handleExtractRPAWithKeys(game, clean, rpaKey, slotKey) {
 				ok = false
 			}
 			fmt.Println()
@@ -300,7 +308,7 @@ func run(rawArgs []string) int {
 
 		switch option {
 		case "1":
-			handleExtractRPA(game, false)
+			handleExtractRPAWithKeys(game, false, rpaKey, slotKey)
 		case "2":
 			handleDecompileRPYC(game, false, force)
 		case "3":
@@ -314,7 +322,7 @@ func run(rawArgs []string) int {
 		case "7":
 			handleOptionsGroup1(game, patchCfg)
 		case "8":
-			handleAllOptions(game, false, force, patchCfg)
+			handleAllOptionsWithKeys(game, false, force, patchCfg, rpaKey, slotKey)
 		default:
 			return 0
 		}
@@ -343,6 +351,8 @@ func reorderArgs(args []string) ([]string, error) {
 		"-quickload-key":  true,
 		"--rpa-key":       true,
 		"-rpa-key":        true,
+		"--slot-key":      true,
+		"-slot-key":       true,
 	}
 
 	var flags, positional []string
@@ -450,7 +460,7 @@ func handleListRPA(game *detector.GameInfo) bool {
 		relPath, _ := filepath.Rel(game.GameDir, rpaPath)
 		listing, err := rpa.List(rpaPath)
 		if err != nil {
-			fmt.Printf("    ! Failed to list %s: %v\n", relPath, err)
+			fmt.Fprintf(os.Stderr, "    ! Failed to list %s: %v\n", relPath, err)
 			totalErrors++
 			continue
 		}
@@ -466,11 +476,7 @@ func handleListRPA(game *detector.GameInfo) bool {
 	return totalErrors == 0
 }
 
-func handleExtractRPA(game *detector.GameInfo, clean bool) bool {
-	return handleExtractRPAWithKey(game, clean, nil)
-}
-
-func handleExtractRPAWithKey(game *detector.GameInfo, clean bool, key []byte) bool {
+func handleExtractRPAWithKeys(game *detector.GameInfo, clean bool, key, slotKey []byte) bool {
 	if !game.HasRPAFiles() {
 		fmt.Println("  There were no .rpa files to unpack.")
 		return true
@@ -481,6 +487,9 @@ func handleExtractRPAWithKey(game *detector.GameInfo, clean bool, key []byte) bo
 
 	totalErrors := 0
 	for _, rpaPath := range game.RPAFiles {
+		if runCtx.Err() != nil {
+			return false
+		}
 		relPath, _ := filepath.Rel(game.GameDir, rpaPath)
 		sizeStr := "unknown size"
 		if info, statErr := os.Stat(rpaPath); statErr == nil {
@@ -488,15 +497,20 @@ func handleExtractRPAWithKey(game *detector.GameInfo, clean bool, key []byte) bo
 		}
 		fmt.Printf("    + Unpacking \"%s\" - %s\n", relPath, sizeStr)
 
-		if err := rpa.ExtractWithOptions(rpaPath, filepath.Dir(rpaPath), rpa.ExtractOptions{Key: key}); err != nil {
-			fmt.Printf("    ! Failed to extract %s: %v\n", relPath, err)
+		opts := rpa.ExtractOptions{
+			Key:            key,
+			SlotKey:        slotKey,
+			ProtectedPaths: game.RPAFiles,
+		}
+		if err := rpa.ExtractContext(runCtx, rpaPath, filepath.Dir(rpaPath), opts); err != nil {
+			fmt.Fprintf(os.Stderr, "    ! Failed to extract %s: %v\n", relPath, err)
 			totalErrors++
 		}
 	}
 
 	fmt.Println()
 	if totalErrors > 0 {
-		fmt.Printf("  Extraction complete with %d errors.\n", totalErrors)
+		fmt.Fprintf(os.Stderr, "  Extraction complete with %d errors.\n", totalErrors)
 	} else {
 		fmt.Println("  Extraction complete.")
 
@@ -508,7 +522,7 @@ func handleExtractRPAWithKey(game *detector.GameInfo, clean bool, key []byte) bo
 				if err := os.Remove(rpaPath); err == nil {
 					cleaned++
 				} else {
-					fmt.Printf("    ! Failed to remove %s: %v\n", filepath.Base(rpaPath), err)
+					fmt.Fprintf(os.Stderr, "    ! Failed to remove %s: %v\n", filepath.Base(rpaPath), err)
 					totalErrors++
 				}
 			}
@@ -520,7 +534,7 @@ func handleExtractRPAWithKey(game *detector.GameInfo, clean bool, key []byte) bo
 	if found, err := utils.FindFilesWithExtensions(game.GameDir, ".rpyc", ".rpymc"); err == nil {
 		game.RPYCFiles = found
 	} else {
-		fmt.Printf("    ! Failed to refresh .rpyc list: %v\n", err)
+		fmt.Fprintf(os.Stderr, "    ! Failed to refresh .rpyc list: %v\n", err)
 		totalErrors++
 	}
 
@@ -537,8 +551,8 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 
 	r, err := runner.NewRunner(game)
 	if err != nil {
-		fmt.Printf("    ! Failed to find Python interpreter: %v\n", err)
-		fmt.Println("    ! RPYC decompilation requires the game's bundled Python interpreter or Python on PATH.")
+		fmt.Fprintf(os.Stderr, "    ! Failed to find Python interpreter: %v\n", err)
+		fmt.Fprintln(os.Stderr, "    ! RPYC decompilation requires the game's bundled Python interpreter or Python on PATH.")
 		return false
 	}
 	defer r.Cleanup()
@@ -555,7 +569,7 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 
 	res, err := r.DecompileAllRPYCContext(runCtx, force)
 	if err != nil {
-		fmt.Printf("    ! Decompilation error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "    ! Decompilation error: %v\n", err)
 		return false
 	}
 
@@ -586,14 +600,14 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 			if err := os.Remove(rpycPath); err == nil {
 				cleaned++
 			} else {
-				fmt.Printf("    ! Failed to remove %s: %v\n", filepath.Base(rpycPath), err)
+				fmt.Fprintf(os.Stderr, "    ! Failed to remove %s: %v\n", filepath.Base(rpycPath), err)
 				cleanErrors++
 			}
 		}
 		fmt.Printf("    Removed %d .rpyc/.rpymc file(s).\n", cleaned)
 	} else if clean && res.Failed > 0 {
-		fmt.Println()
-		fmt.Printf("  ! Skipping cleanup because %d files failed to decompile.\n", res.Failed)
+		fmt.Fprintln(os.Stderr)
+		fmt.Fprintf(os.Stderr, "  ! Skipping cleanup because %d files failed to decompile.\n", res.Failed)
 	}
 
 	return res.Failed == 0 && cleanErrors == 0
@@ -604,7 +618,7 @@ func handleEnableConsole(game *detector.GameInfo, cfg *patcher.Config) bool {
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableConsole(); err != nil {
-		fmt.Printf("    ! Failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "    ! Failed: %v\n", err)
 		return false
 	}
 
@@ -618,7 +632,7 @@ func handleEnableQuickSave(game *detector.GameInfo, cfg *patcher.Config) bool {
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableQuickSave(); err != nil {
-		fmt.Printf("    ! Failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "    ! Failed: %v\n", err)
 		return false
 	}
 
@@ -633,7 +647,7 @@ func handleEnableSkip(game *detector.GameInfo, cfg *patcher.Config) bool {
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableSkip(); err != nil {
-		fmt.Printf("    ! Failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "    ! Failed: %v\n", err)
 		return false
 	}
 
@@ -646,7 +660,7 @@ func handleEnableRollback(game *detector.GameInfo, cfg *patcher.Config) bool {
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableRollback(); err != nil {
-		fmt.Printf("    ! Failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "    ! Failed: %v\n", err)
 		return false
 	}
 
@@ -665,12 +679,8 @@ func handleOptionsGroup1(game *detector.GameInfo, cfg *patcher.Config) bool {
 	return ok
 }
 
-func handleAllOptions(game *detector.GameInfo, clean bool, force bool, cfg *patcher.Config) bool {
-	return handleAllOptionsWithKey(game, clean, force, cfg, nil)
-}
-
-func handleAllOptionsWithKey(game *detector.GameInfo, clean bool, force bool, cfg *patcher.Config, rpaKey []byte) bool {
-	ok := handleExtractRPAWithKey(game, clean, rpaKey)
+func handleAllOptionsWithKeys(game *detector.GameInfo, clean bool, force bool, cfg *patcher.Config, rpaKey, slotKey []byte) bool {
+	ok := handleExtractRPAWithKeys(game, clean, rpaKey, slotKey)
 	fmt.Println()
 	ok = handleDecompileRPYC(game, clean, force) && ok
 	fmt.Println()
@@ -708,7 +718,7 @@ func browseDirectory(startPath string) string {
 
 		dirs, err := listSubdirectories(currentPath)
 		if err != nil {
-			fmt.Printf("  Error listing directory: %v\n", err)
+			fmt.Fprintf(os.Stderr, "  Error listing directory: %v\n", err)
 			waitForKey()
 			return ""
 		}

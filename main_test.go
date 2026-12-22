@@ -28,3 +28,17 @@ func TestReorderArgs(t *testing.T) {
 		t.Fatalf("expected error for dangling --quicksave-key, got nil")
 	}
 }
+
+func TestReorderArgsSlotKey(t *testing.T) {
+	got, err := reorderArgs([]string{"/path/to/game", "-e", "--rpa-key", "aa", "--slot-key", "bb"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"-e", "--rpa-key", "aa", "--slot-key", "bb", "/path/to/game"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if _, err := reorderArgs([]string{"/path/to/game", "--slot-key"}); err == nil {
+		t.Fatal("expected error for dangling --slot-key")
+	}
+}

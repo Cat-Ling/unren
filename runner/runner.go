@@ -1,4 +1,4 @@
-// Package runner executes embedded Python scripts (rpatool, unrpyc) using
+// Package runner executes embedded Python scripts (unrpyc) using
 // either the game's bundled Python interpreter or a compatible system Python.
 package runner
 

@@ -3,6 +3,7 @@ package rpa
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -15,7 +16,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -24,6 +24,8 @@ const (
 	rpa4SignatureSize  = 64
 	rpa4LegacyHdrSize  = 34
 	rpa4MemberHdrBytes = 12 + chacha20NonceSize // 12-byte magic + 12-byte ChaCha20 nonce
+	// sealedStreamChunkSize must be a multiple of chacha20BlockSize (64) so the block counter stays aligned.
+	sealedStreamChunkSize = 64 * 1024
 )
 
 var (
@@ -31,14 +33,6 @@ var (
 	rpycFileMagic   = []byte{0x8a, 0x48, 0xdd, 0x8d, 0x26, 0x6a, 0xad, 0x49, 0xf5, 0x27}
 	rpycSlotMagic   = []byte{0x90, 0x49, 0x15, 0xfc, 0xb2, 0xa9, 0x2d, 0x6d, 0x8c, 0x57, 0xf1}
 )
-
-type sealedRPA4Index struct {
-	Entries map[string]struct {
-		Offset int64  `json:"offset"`
-		Length int64  `json:"length"`
-		SHA256 string `json:"sha256"`
-	} `json:"entries"`
-}
 
 // ParseHexKey decodes a 32-byte (64 hex character) ChaCha20 key.
 func ParseHexKey(s string) ([]byte, error) {
@@ -108,6 +102,7 @@ func parseSealedRPA4(f *os.File, hdr []byte, archiveSize int64) (*Archive, error
 	if idxOff < rpa4HeaderSize || idxLen <= 0 || idxOff > archiveSize || idxLen > archiveSize-idxOff {
 		return nil, fmt.Errorf("invalid sealed RPA-4.0 index range offset=%d len=%d (archive size %d)", idxOff, idxLen, archiveSize)
 	}
+	idxEnd := idxOff + idxLen
 
 	sr := io.NewSectionReader(f, idxOff, idxLen)
 	zr, err := zlib.NewReader(sr)
@@ -135,16 +130,24 @@ func parseSealedRPA4(f *os.File, hdr []byte, archiveSize int64) (*Archive, error
 	entries := make([]Entry, 0, len(names))
 	for _, name := range names {
 		meta := idx[name]
-		if meta.Offset < 0 || meta.Length < 0 {
-			return nil, fmt.Errorf("sealed RPA-4.0 entry %q has negative offset/length (%d, %d)", name, meta.Offset, meta.Length)
+		off := *meta.Offset
+		length := *meta.Length
+		if off < rpa4HeaderSize || length < 0 {
+			return nil, fmt.Errorf("sealed RPA-4.0 entry %q has invalid offset/length (%d, %d)", name, off, length)
+		}
+		if off > archiveSize || length > archiveSize-off {
+			return nil, fmt.Errorf("sealed RPA-4.0 entry %q range (%d+%d) exceeds archive size (%d)", name, off, length, archiveSize)
+		}
+		if length > 0 && off < idxEnd && idxOff < off+length {
+			return nil, fmt.Errorf("sealed RPA-4.0 entry %q overlaps index range", name)
 		}
 		entries = append(entries, Entry{
 			Name:   name,
 			Sealed: true,
 			SHA256: strings.ToLower(strings.TrimSpace(meta.SHA256)),
 			Chunks: []Chunk{{
-				Offset: meta.Offset,
-				Length: meta.Length,
+				Offset: off,
+				Length: length,
 			}},
 		})
 	}
@@ -157,8 +160,8 @@ func parseSealedRPA4(f *os.File, hdr []byte, archiveSize int64) (*Archive, error
 }
 
 type sealedEntryMeta struct {
-	Offset int64  `json:"offset"`
-	Length int64  `json:"length"`
+	Offset *int64 `json:"offset"`
+	Length *int64 `json:"length"`
 	SHA256 string `json:"sha256"`
 }
 
@@ -172,6 +175,7 @@ func decodeSealedIndexBounded(rawJSON []byte) (map[string]sealedEntryMeta, error
 		return nil, errors.New("decode sealed RPA-4.0 index JSON: expected object")
 	}
 	entries := make(map[string]sealedEntryMeta)
+	sawEntries := false
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -188,6 +192,10 @@ func decodeSealedIndexBounded(rawJSON []byte) (map[string]sealedEntryMeta, error
 			}
 			continue
 		}
+		if sawEntries {
+			return nil, errors.New("decode sealed RPA-4.0 index JSON: duplicate entries object")
+		}
+		sawEntries = true
 		eTok, err := dec.Token()
 		if err != nil {
 			return nil, fmt.Errorf("decode sealed RPA-4.0 entries: %w", err)
@@ -207,9 +215,15 @@ func decodeSealedIndexBounded(rawJSON []byte) (map[string]sealedEntryMeta, error
 			if !ok {
 				return nil, errors.New("decode sealed RPA-4.0 entry name: expected string")
 			}
+			if _, dup := entries[name]; dup {
+				return nil, fmt.Errorf("decode sealed RPA-4.0 entries: duplicate entry %q", name)
+			}
 			var meta sealedEntryMeta
 			if err := dec.Decode(&meta); err != nil {
 				return nil, fmt.Errorf("decode sealed RPA-4.0 entry %q: %w", name, err)
+			}
+			if meta.Offset == nil || meta.Length == nil {
+				return nil, fmt.Errorf("decode sealed RPA-4.0 entry %q: missing required offset or length", name)
 			}
 			entries[name] = meta
 		}
@@ -217,41 +231,144 @@ func decodeSealedIndexBounded(rawJSON []byte) (map[string]sealedEntryMeta, error
 			return nil, fmt.Errorf("decode sealed RPA-4.0 entries end: %w", err)
 		}
 	}
+	if !sawEntries {
+		return nil, errors.New("decode sealed RPA-4.0 index JSON: missing entries object")
+	}
 	return entries, nil
 }
 
-func readAndDecryptSealedMember(src *os.File, entry Entry, key []byte) ([]byte, error) {
+// verifySealedMembersPreFlight streams every sealed member in constant memory to verify
+// its 12-byte magic and SHA-256 digest before any output directories or files are written.
+func verifySealedMembersPreFlight(ctx context.Context, src *os.File, entries []Entry) error {
+	buf := make([]byte, sealedStreamChunkSize)
+	var hdr [rpa4MemberHdrBytes]byte
+	for _, entry := range entries {
+		if !entry.Sealed {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(entry.Chunks) != 1 {
+			return fmt.Errorf("sealed entry %q must have exactly 1 chunk", entry.Name)
+		}
+		ch := entry.Chunks[0]
+		if ch.Length < rpa4MemberHdrBytes {
+			return fmt.Errorf("sealed entry %q is too short (%d bytes)", entry.Name, ch.Length)
+		}
+		sr := io.NewSectionReader(src, ch.Offset, ch.Length)
+		if _, err := io.ReadFull(sr, hdr[:]); err != nil {
+			return fmt.Errorf("read sealed entry %q header: %w", entry.Name, err)
+		}
+		if !bytes.HasPrefix(hdr[:], rpa4MemberMagic) {
+			return fmt.Errorf("sealed entry %q missing RPA-4.0 member magic", entry.Name)
+		}
+		if entry.SHA256 == "" {
+			continue
+		}
+		h := sha256.New()
+		h.Write(hdr[:])
+		if _, err := copyWithContext(ctx, h, sr, buf); err != nil {
+			return fmt.Errorf("verify sealed entry %q: %w", entry.Name, err)
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if got != entry.SHA256 {
+			return fmt.Errorf("sealed entry %q sha256 mismatch (got %s, want %s)", entry.Name, got, entry.SHA256)
+		}
+	}
+	return nil
+}
+
+// extractSealedMember decrypts a sealed RPA-4.0 member into dst using constant-memory
+// streaming ChaCha20 + SHA-256 verification. If slotKey is provided for a sealed .rpyc/.rpymc
+// member, its encrypted slots are rewritten into standard RENPY RPC2 format.
+func extractSealedMember(ctx context.Context, src *os.File, dst io.Writer, entry Entry, key, slotKey []byte) error {
 	if len(entry.Chunks) != 1 {
-		return nil, fmt.Errorf("sealed entry %q must have exactly 1 chunk", entry.Name)
+		return fmt.Errorf("sealed entry %q must have exactly 1 chunk", entry.Name)
 	}
 	if len(key) != chacha20KeySize {
-		return nil, fmt.Errorf("sealed RPA-4.0 archive requires a 32-byte --rpa-key (64 hex chars)")
+		return fmt.Errorf("sealed RPA-4.0 archive requires a 32-byte --rpa-key (64 hex chars)")
 	}
 	ch := entry.Chunks[0]
 	if ch.Length < rpa4MemberHdrBytes {
-		return nil, fmt.Errorf("sealed entry %q is too short (%d bytes)", entry.Name, ch.Length)
+		return fmt.Errorf("sealed entry %q is too short (%d bytes)", entry.Name, ch.Length)
 	}
-	blob := make([]byte, ch.Length)
+
 	sr := io.NewSectionReader(src, ch.Offset, ch.Length)
-	if _, err := io.ReadFull(sr, blob); err != nil {
-		return nil, fmt.Errorf("read sealed entry %q: %w", entry.Name, err)
+	var hdr [rpa4MemberHdrBytes]byte
+	if _, err := io.ReadFull(sr, hdr[:]); err != nil {
+		return fmt.Errorf("read sealed entry %q: %w", entry.Name, err)
 	}
+	if !bytes.HasPrefix(hdr[:], rpa4MemberMagic) {
+		return fmt.Errorf("sealed entry %q missing RPA-4.0 member magic", entry.Name)
+	}
+	nonce := hdr[len(rpa4MemberMagic):rpa4MemberHdrBytes]
+	payloadLen := ch.Length - rpa4MemberHdrBytes
+
+	h := sha256.New()
 	if entry.SHA256 != "" {
-		sum := sha256.Sum256(blob)
-		got := hex.EncodeToString(sum[:])
-		if got != entry.SHA256 {
-			return nil, fmt.Errorf("sealed entry %q sha256 mismatch (got %s, want %s)", entry.Name, got, entry.SHA256)
+		h.Write(hdr[:])
+	}
+
+	needSlotUnseal := len(slotKey) > 0 && isRPYCName(entry.Name) && payloadLen >= int64(len(rpycFileMagic)) && payloadLen <= MaxIndexBytes
+	var unsealBuf bytes.Buffer
+	var sink io.Writer = dst
+	if needSlotUnseal {
+		unsealBuf.Grow(int(payloadLen))
+		sink = &unsealBuf
+	}
+
+	buf := make([]byte, sealedStreamChunkSize)
+	remaining := payloadLen
+	var counter uint32
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		want := int64(len(buf))
+		if remaining < want {
+			want = remaining
+		}
+		chunk := buf[:want]
+		if _, err := io.ReadFull(sr, chunk); err != nil {
+			return fmt.Errorf("read sealed entry %q: %w", entry.Name, err)
+		}
+		if entry.SHA256 != "" {
+			h.Write(chunk)
+		}
+		if err := chacha20XOR(chunk, chunk, key, nonce, counter); err != nil {
+			return err
+		}
+		if _, err := sink.Write(chunk); err != nil {
+			return err
+		}
+		remaining -= want
+		if remaining > 0 {
+			counter += uint32(want / chacha20BlockSize)
 		}
 	}
-	if !bytes.HasPrefix(blob, rpa4MemberMagic) {
-		return nil, fmt.Errorf("sealed entry %q missing RPA-4.0 member magic", entry.Name)
+
+	if entry.SHA256 != "" {
+		got := hex.EncodeToString(h.Sum(nil))
+		if got != entry.SHA256 {
+			return fmt.Errorf("sealed entry %q sha256 mismatch (got %s, want %s)", entry.Name, got, entry.SHA256)
+		}
 	}
-	nonce := blob[len(rpa4MemberMagic):rpa4MemberHdrBytes]
-	payload := blob[rpa4MemberHdrBytes:]
-	if err := chacha20XOR(payload, payload, key, nonce, 0); err != nil {
-		return nil, err
+
+	if needSlotUnseal {
+		plain := unsealBuf.Bytes()
+		if bytes.HasPrefix(plain, rpycFileMagic) {
+			unsealed, err := UnsealRPYC(plain, slotKey)
+			if err != nil {
+				return fmt.Errorf("unseal rpyc %q: %w", entry.Name, err)
+			}
+			plain = unsealed
+		}
+		if _, err := dst.Write(plain); err != nil {
+			return err
+		}
 	}
-	return payload, nil
+	return nil
 }
 
 // UnsealRPYC rewrites a sealed .rpyc file (ChaCha20-encrypted slots) into standard RENPY RPC2 format.
@@ -339,24 +456,35 @@ func UnsealRPYC(data, key []byte) ([]byte, error) {
 	return out, nil
 }
 
+func hasAnyRPYCMagic(b []byte) bool {
+	if bytes.HasPrefix(b, []byte("RENPY RPC2")) || bytes.HasPrefix(b, rpycFileMagic) {
+		return true
+	}
+	// Legacy Ren'Py RPC1 files are raw zlib streams (CMF=0x78, valid FCHECK).
+	if len(b) >= 2 && b[0] == 0x78 && ((uint16(b[0])<<8)|uint16(b[1]))%31 == 0 {
+		return true
+	}
+	return false
+}
+
 func hasAnyImageMagic(b []byte) bool {
 	if bytes.HasPrefix(b, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}) {
-		return true // PNG
+		return true
 	}
 	if bytes.HasPrefix(b, []byte{0xff, 0xd8, 0xff}) {
-		return true // JPEG
+		return true
 	}
 	if len(b) >= 12 && bytes.HasPrefix(b, []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP")) {
-		return true // WebP
+		return true
 	}
 	if bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a")) {
-		return true // GIF
+		return true
 	}
 	if bytes.HasPrefix(b, []byte("BM")) {
-		return true // BMP
+		return true
 	}
 	if len(b) >= 12 && bytes.Equal(b[4:8], []byte("ftyp")) {
-		return true // AVIF / HEIF / ISO BMFF
+		return true
 	}
 	return false
 }
@@ -369,109 +497,92 @@ func hasAnyAudioMagic(b []byte) bool {
 		return true
 	}
 	if len(b) >= 2 && b[0] == 0xff && (b[1]&0xe0) == 0xe0 {
-		return true // MPEG audio frame sync
+		return true
 	}
 	if len(b) >= 12 && bytes.Equal(b[4:8], []byte("ftyp")) {
-		return true // M4A / AAC
+		return true
 	}
 	return false
 }
 
 func hasAnyVideoMagic(b []byte) bool {
 	if bytes.HasPrefix(b, []byte{0x1a, 0x45, 0xdf, 0xa3}) || bytes.HasPrefix(b, []byte("OggS")) {
-		return true // WebM/MKV or OGV
+		return true
 	}
 	if len(b) >= 12 && bytes.Equal(b[4:8], []byte("ftyp")) {
-		return true // MP4
+		return true
 	}
 	return false
 }
 
-// verifySealedKeySanity decrypts only the leading bytes of the first entry with a
-// known file family (scripts, images, audio, video, UTF-8 text) to catch wrong keys
-// early before creating directories or writing garbage to disk.
-// Format checks intentionally accept any valid container magic within the same media
-// family because games often store WebP/PNG bytes under a .jpg extension (and vice versa).
-func verifySealedKeySanity(src *os.File, entries []Entry, key []byte) error {
-	for _, entry := range entries {
-		if !entry.Sealed || len(entry.Chunks) != 1 {
-			continue
+// looksLikeText accepts UTF-8, UTF-16 BOM, CP1252, Latin-1, and Shift-JIS text
+// while rejecting uniform random ciphertext (which contains NUL/control bytes).
+func looksLikeText(b []byte) bool {
+	if len(b) >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) {
+		return true // UTF-16 LE/BE BOM
+	}
+	for _, c := range b {
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f' {
+			return false
 		}
-		ch := entry.Chunks[0]
-		if ch.Length <= rpa4MemberHdrBytes {
+	}
+	return true
+}
+
+// verifySealedKeySanity decrypts only the leading bytes of one representative entry
+// to catch wrong ChaCha20 keys before creating directories or writing garbage to disk.
+// Strong binary container headers (rpyc, images, audio, video) are preferred over
+// text heuristics so legacy-encoded text files never cause false rejections.
+func verifySealedKeySanity(src *os.File, entries []Entry, key []byte) error {
+	var textFallback *Entry
+	for i := range entries {
+		entry := &entries[i]
+		if !entry.Sealed || len(entry.Chunks) != 1 || entry.Chunks[0].Length <= rpa4MemberHdrBytes {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(entry.Name))
-		var expectLabel string
-		var check func(sample []byte) bool
-
 		switch ext {
 		case ".rpyc", ".rpymc":
-			expectLabel = "RENPY RPC2"
-			check = func(b []byte) bool {
-				return len(b) >= 10 && (bytes.HasPrefix(b, []byte("RENPY RPC2")) || bytes.HasPrefix(b, rpycFileMagic))
-			}
+			return checkSealedSample(src, *entry, key, "RENPY RPC2/RPC1", hasAnyRPYCMagic)
 		case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif":
-			expectLabel = "image header"
-			check = hasAnyImageMagic
+			return checkSealedSample(src, *entry, key, "image header", hasAnyImageMagic)
 		case ".ogg", ".opus", ".wav", ".flac", ".mp3", ".m4a":
-			expectLabel = "audio header"
-			check = hasAnyAudioMagic
+			return checkSealedSample(src, *entry, key, "audio header", hasAnyAudioMagic)
 		case ".webm", ".mkv", ".mp4", ".ogv":
-			expectLabel = "video header"
-			check = hasAnyVideoMagic
+			return checkSealedSample(src, *entry, key, "video header", hasAnyVideoMagic)
 		case ".rpy", ".rpym", ".txt", ".json":
-			expectLabel = "UTF-8 text"
-			check = func(b []byte) bool {
-				if bytes.IndexByte(b, 0) >= 0 {
-					return false
-				}
-				return utf8.Valid(b)
+			if textFallback == nil {
+				textFallback = entry
 			}
-		default:
-			continue
 		}
+	}
+	if textFallback != nil {
+		return checkSealedSample(src, *textFallback, key, "text content", looksLikeText)
+	}
+	return nil
+}
 
-		sampleLen := ch.Length - rpa4MemberHdrBytes
-		if sampleLen > 64 {
-			sampleLen = 64
-		}
-		buf := make([]byte, rpa4MemberHdrBytes+sampleLen)
-		sr := io.NewSectionReader(src, ch.Offset, int64(len(buf)))
-		if _, err := io.ReadFull(sr, buf); err != nil {
-			return nil // let full extraction report I/O errors
-		}
-		if !bytes.HasPrefix(buf, rpa4MemberMagic) {
-			return nil // let full extraction report magic error
-		}
-		nonce := buf[len(rpa4MemberMagic):rpa4MemberHdrBytes]
-		sample := buf[rpa4MemberHdrBytes:]
-		if err := chacha20XOR(sample, sample, key, nonce, 0); err != nil {
-			return err
-		}
-		if expectLabel == "UTF-8 text" && sampleLen == 64 {
-			for len(sample) > 0 && !utf8.Valid(sample) {
-				if len(sample) < 61 {
-					break
-				}
-				sample = sample[:len(sample)-1]
-			}
-		}
-		if !check(sample) {
-			// Distinguish corrupted ciphertext from a wrong key when sha256 metadata exists.
-			if entry.SHA256 != "" {
-				full := io.NewSectionReader(src, ch.Offset, ch.Length)
-				h := sha256.New()
-				if _, err := io.Copy(h, full); err == nil {
-					got := hex.EncodeToString(h.Sum(nil))
-					if got != entry.SHA256 {
-						return fmt.Errorf("sealed entry %q sha256 mismatch (got %s, want %s)", entry.Name, got, entry.SHA256)
-					}
-				}
-			}
-			return fmt.Errorf("possible wrong --rpa-key: decrypted header mismatch for %q (expected %s)", entry.Name, expectLabel)
-		}
-		return nil // first known-family entry passed
+func checkSealedSample(src *os.File, entry Entry, key []byte, expectLabel string, check func([]byte) bool) error {
+	ch := entry.Chunks[0]
+	sampleLen := ch.Length - rpa4MemberHdrBytes
+	if sampleLen > 64 {
+		sampleLen = 64
+	}
+	buf := make([]byte, rpa4MemberHdrBytes+sampleLen)
+	sr := io.NewSectionReader(src, ch.Offset, int64(len(buf)))
+	if _, err := io.ReadFull(sr, buf); err != nil {
+		return nil
+	}
+	if !bytes.HasPrefix(buf, rpa4MemberMagic) {
+		return nil
+	}
+	nonce := buf[len(rpa4MemberMagic):rpa4MemberHdrBytes]
+	sample := buf[rpa4MemberHdrBytes:]
+	if err := chacha20XOR(sample, sample, key, nonce, 0); err != nil {
+		return err
+	}
+	if !check(sample) {
+		return fmt.Errorf("possible wrong --rpa-key: decrypted header mismatch for %q (expected %s)", entry.Name, expectLabel)
 	}
 	return nil
 }

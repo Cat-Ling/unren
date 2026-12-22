@@ -595,3 +595,135 @@ func TestPickleBoundedScalarLineAndUnicodeExpansion(t *testing.T) {
 		t.Fatalf("expected allocation limit error for expanding UNICODE, got %v", err)
 	}
 }
+
+func TestHardeningRegressions(t *testing.T) {
+	t.Run("rpa32_three_field_and_alt1", func(t *testing.T) {
+		// 3-field RPA-3.2 (unrpa format)
+		dir := t.TempDir()
+		rpa32Path := filepath.Join(dir, "three.rpa")
+		key := uint64(0x1337beef)
+		payload := []byte("hello 3-field 3.2")
+		hdrPlace := fmt.Sprintf("RPA-3.2 %016x %08x\n", 0, key)
+		var buf bytes.Buffer
+		buf.WriteString(hdrPlace)
+		ofs := int64(buf.Len())
+		buf.Write(payload)
+		idxOfs := buf.Len()
+		var zbuf bytes.Buffer
+		zw := zlib.NewWriter(&zbuf)
+		_, _ = zw.Write(encodeSimplePickle(map[string][]Chunk{
+			"a.txt": {{Offset: int64(uint64(ofs) ^ key), Length: int64(uint64(len(payload)) ^ key)}},
+		}))
+		_ = zw.Close()
+		buf.Write(zbuf.Bytes())
+		raw := buf.Bytes()
+		copy(raw[:len(hdrPlace)], fmt.Sprintf("RPA-3.2 %016x %08x\n", idxOfs, key))
+		if err := os.WriteFile(rpa32Path, raw, 0644); err != nil {
+			t.Fatal(err)
+		}
+		out32 := filepath.Join(dir, "out32")
+		if err := Extract(rpa32Path, out32); err != nil {
+			t.Fatalf("Extract 3-field RPA-3.2 failed: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(out32, "a.txt"))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("RPA-3.2 mismatch: got %q err=%v", got, err)
+		}
+
+		// ALT-1.0 format
+		altPath := filepath.Join(dir, "alt.rpa")
+		rawKey := uint64(0x12345678)
+		effKey := rawKey ^ alt1ExtraKey
+		altPlace := fmt.Sprintf("ALT-1.0 %08x %016x\n", rawKey, 0)
+		var abuf bytes.Buffer
+		abuf.WriteString(altPlace)
+		aOfs := int64(abuf.Len())
+		abuf.Write([]byte("hello alt"))
+		aIdxOfs := abuf.Len()
+		var az bytes.Buffer
+		azw := zlib.NewWriter(&az)
+		_, _ = azw.Write(encodeSimplePickle(map[string][]Chunk{
+			"alt.txt": {{Offset: int64(uint64(aOfs) ^ effKey), Length: int64(uint64(9) ^ effKey)}},
+		}))
+		_ = azw.Close()
+		abuf.Write(az.Bytes())
+		araw := abuf.Bytes()
+		copy(araw[:len(altPlace)], fmt.Sprintf("ALT-1.0 %08x %016x\n", rawKey, aIdxOfs))
+		if err := os.WriteFile(altPath, araw, 0644); err != nil {
+			t.Fatal(err)
+		}
+		outAlt := filepath.Join(dir, "outalt")
+		if err := Extract(altPath, outAlt); err != nil {
+			t.Fatalf("Extract ALT-1.0 failed: %v", err)
+		}
+		gotAlt, err := os.ReadFile(filepath.Join(outAlt, "alt.txt"))
+		if err != nil || string(gotAlt) != "hello alt" {
+			t.Fatalf("ALT-1.0 mismatch: got %q err=%v", gotAlt, err)
+		}
+	})
+
+	t.Run("self_overwrite_and_protected_path_blocked", func(t *testing.T) {
+		rpaPath := buildTestRPA(t, "RPA-3.0", 0x42424242, map[string][]byte{
+			"test.rpa": []byte("CORRUPTED"),
+		}, nil)
+		orig, _ := os.ReadFile(rpaPath)
+		err := Extract(rpaPath, filepath.Dir(rpaPath))
+		if err == nil || !strings.Contains(err.Error(), "protected archive") {
+			t.Fatalf("expected protected archive error, got %v", err)
+		}
+		after, _ := os.ReadFile(rpaPath)
+		if !bytes.Equal(orig, after) {
+			t.Fatal("source archive was modified despite self-overwrite guard")
+		}
+	})
+
+	t.Run("control_chars_and_list_validation", func(t *testing.T) {
+		ansiPath := buildTestRPA(t, "RPA-3.0", 0x42424242, map[string][]byte{
+			"\x1b[31mevil\x1b[0m.txt": []byte("x"),
+		}, nil)
+		if _, err := List(ansiPath); err == nil {
+			t.Fatal("expected List to reject ANSI control character filename")
+		}
+		if err := Extract(ansiPath, t.TempDir()); err == nil {
+			t.Fatal("expected Extract to reject ANSI control character filename")
+		}
+
+		travPath := buildTestRPA(t, "RPA-3.0", 0x42424242, map[string][]byte{
+			"../../etc/passwd": []byte("x"),
+		}, nil)
+		if _, err := List(travPath); err == nil {
+			t.Fatal("expected List to reject path traversal")
+		}
+	})
+
+	t.Run("unicode_nfc_nfd_collision_rejected", func(t *testing.T) {
+		rpaPath := buildTestRPA(t, "RPA-3.0", 0x42424242, map[string][]byte{
+			"caf\u00e9.txt":  []byte("nfc"),
+			"cafe\u0301.txt": []byte("nfd"),
+		}, nil)
+		if err := Extract(rpaPath, t.TempDir()); err == nil {
+			t.Fatal("expected NFC/NFD collision error")
+		}
+	})
+
+	t.Run("header_without_newline_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "nonl.rpa")
+		var zbuf bytes.Buffer
+		zw := zlib.NewWriter(&zbuf)
+		_, _ = zw.Write(encodeSimplePickle(map[string][]Chunk{
+			"a.txt": {{Offset: 1100, Length: 2}},
+		}))
+		_ = zw.Close()
+		prefix := fmt.Sprintf("RPA-2.0 %016x", 1102)
+		raw := append([]byte(prefix), bytes.Repeat([]byte{' '}, 1100-len(prefix))...)
+		raw = append(raw, []byte("hi")...)
+		raw = append(raw, zbuf.Bytes()...)
+		if err := os.WriteFile(p, raw, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := Extract(p, filepath.Join(dir, "out")); err == nil {
+			t.Fatal("expected header missing newline error")
+		}
+	})
+}
