@@ -14,8 +14,8 @@ OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 
 ---
-Note on bundled third-party components:
-This repository and compiled binaries embed third-party scripts (unrpyc under
-the MIT License, and codegen.py under the BSD 3-Clause License). Redistributions
-of this repository or compiled binaries must retain the notices in
-THIRD_PARTY_LICENSES.md.
+Note on bundled and adapted third-party components:
+This repository and compiled binaries embed or adapt third-party software
+(unrpyc under the MIT License, rpycdec under the MIT License, and codegen.py
+under the BSD 3-Clause License). Redistributions of this repository or
+compiled binaries must retain the notices in THIRD_PARTY_LICENSES.md.

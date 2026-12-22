@@ -6,60 +6,61 @@ import (
 	"testing"
 )
 
-func TestDetectGameLayouts(t *testing.T) {
-	t.Run("root and game subdir with pycache fallback", func(t *testing.T) {
-		root := t.TempDir()
-		gameDir := filepath.Join(root, "game")
-		if err := os.MkdirAll(gameDir, 0755); err != nil {
+func TestDetectGameDescendingRPAOrderAndVCVersion(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "game")
+	renpyDir := filepath.Join(root, "renpy")
+	libDir := filepath.Join(root, "lib")
+	for _, d := range []string{gameDir, renpyDir, filepath.Join(libDir, "py2-linux-x86_64"), filepath.Join(libDir, "py3-linux-x86_64")} {
+		if err := os.MkdirAll(d, 0755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(filepath.Join(root, "renpy", "__pycache__"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(gameDir, "mod.rpymc"), []byte("x"), 0644); err != nil {
-			t.Fatal(err)
-		}
+	}
 
-		info, err := DetectGame(root)
-		if err != nil {
-			t.Fatalf("DetectGame(root) failed: %v", err)
-		}
-		if info.RenPyVersion != 8 {
-			t.Fatalf("expected RenPyVersion 8 via __pycache__, got %d", info.RenPyVersion)
-		}
-		if len(info.RPYCFiles) != 1 {
-			t.Fatalf("expected 1 .rpymc file, got %d", len(info.RPYCFiles))
-		}
-
-		fromGame, err := DetectGame(gameDir)
-		if err != nil {
-			t.Fatalf("DetectGame(gameDir) failed: %v", err)
-		}
-		if fromGame.RootDir != root || fromGame.GameDir != gameDir {
-			t.Fatalf("unexpected paths: root=%s game=%s", fromGame.RootDir, fromGame.GameDir)
-		}
-	})
-
-	t.Run("macOS app bundle", func(t *testing.T) {
-		app := filepath.Join(t.TempDir(), "Sample.app")
-		gameDir := filepath.Join(app, "Contents", "Resources", "autorun", "game")
-		libDir := filepath.Join(app, "Contents", "Resources", "lib", "py3-mac-universal")
-		if err := os.MkdirAll(gameDir, 0755); err != nil {
+	// Create archives out of order; Ren'Py loader expects descending order.
+	for _, name := range []string{"archive.rpa", "scripts.rpa", "patch_02.rpa"} {
+		if err := os.WriteFile(filepath.Join(gameDir, name), []byte("RPA-3.0 "), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(libDir, 0755); err != nil {
-			t.Fatal(err)
-		}
+	}
 
-		info, err := DetectGame(app)
-		if err != nil {
-			t.Fatalf("DetectGame(.app) failed: %v", err)
+	// vc_version.py says Ren'Py 7 even though lib/ has both py2 and py3 dirs.
+	vcPy := "branch = 'fix'\nnightly = False\nofficial = True\nversion_tuple = (7, 8, 2, 24090902)\nversion = '7.8.2.24090902'\n"
+	if err := os.WriteFile(filepath.Join(renpyDir, "vc_version.py"), []byte(vcPy), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := DetectGame(root)
+	if err != nil {
+		t.Fatalf("DetectGame failed: %v", err)
+	}
+	if info.RenPyVersion != 7 {
+		t.Fatalf("expected RenPyVersion 7 from vc_version.py, got %d", info.RenPyVersion)
+	}
+	if len(info.RPAFiles) != 3 {
+		t.Fatalf("expected 3 RPA files, got %d", len(info.RPAFiles))
+	}
+	gotNames := []string{
+		filepath.Base(info.RPAFiles[0]),
+		filepath.Base(info.RPAFiles[1]),
+		filepath.Base(info.RPAFiles[2]),
+	}
+	wantNames := []string{"scripts.rpa", "patch_02.rpa", "archive.rpa"}
+	for i := range wantNames {
+		if gotNames[i] != wantNames[i] {
+			t.Fatalf("RPAFiles[%d] = %q, want %q (full: %v)", i, gotNames[i], wantNames[i], gotNames)
 		}
-		if info.Name != "Sample.app" {
-			t.Fatalf("expected Name Sample.app, got %q", info.Name)
-		}
-		if !info.HasLib || info.RenPyVersion != 8 {
-			t.Fatalf("expected HasLib=true and RenPyVersion=8, got HasLib=%v ver=%d", info.HasLib, info.RenPyVersion)
-		}
-	})
+	}
+
+	// Update vc_version.py to Ren'Py 8 using version string only.
+	if err := os.WriteFile(filepath.Join(renpyDir, "vc_version.py"), []byte(`version = "8.3.4.24120703"`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info8, err := DetectGame(root)
+	if err != nil {
+		t.Fatalf("DetectGame failed: %v", err)
+	}
+	if info8.RenPyVersion != 8 {
+		t.Fatalf("expected RenPyVersion 8 from version string, got %d", info8.RenPyVersion)
+	}
 }

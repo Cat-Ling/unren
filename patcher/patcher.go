@@ -105,6 +105,15 @@ func (p *Patcher) EnableRollback() error {
 	return p.writeFile("unren-rollback.rpy", content)
 }
 
+// EnableSaveLocation creates unren-save-location.rpy to keep desktop saves inside game/saves.
+func (p *Patcher) EnableSaveLocation() error {
+	content, err := files.GetRPYContent(files.RPYFiles.SaveLocation)
+	if err != nil {
+		return fmt.Errorf("failed to load save-location template: %w", err)
+	}
+	return p.writeFile("unren-save-location.rpy", content)
+}
+
 // EnableAll enables all patching features (console, quick save, skip, rollback).
 func (p *Patcher) EnableAll() error {
 	if err := p.EnableConsole(); err != nil {
@@ -129,6 +138,7 @@ func PatchFiles() []string {
 		"unren-quick.rpy",
 		"unren-skip.rpy",
 		"unren-rollback.rpy",
+		"unren-save-location.rpy",
 	}
 }
 

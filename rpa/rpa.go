@@ -63,6 +63,9 @@ type ExtractOptions struct {
 	SlotKey []byte
 	// ProtectedPaths are additional filesystem paths (e.g. sibling .rpa archives) that extraction must not overwrite.
 	ProtectedPaths []string
+	// SkipExisting preserves existing regular files on disk instead of overwriting them
+	// (matching Ren'Py's loose-file and descending archive loader precedence).
+	SkipExisting bool
 }
 
 // ListEntry describes one archive member returned by List.
@@ -375,6 +378,16 @@ func extractParsedArchive(ctx context.Context, f *os.File, absRpaPath string, ar
 	for i, entry := range archive.Entries {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if opts.SkipExisting {
+			if info, statErr := os.Lstat(destPaths[i]); statErr == nil {
+				if info.Mode().IsRegular() {
+					continue
+				}
+				return fmt.Errorf("extract %q: destination is an existing non-regular file (%s)", entry.Name, info.Mode().Type())
+			} else if !os.IsNotExist(statErr) {
+				return fmt.Errorf("extract %q: stat destination: %w", entry.Name, statErr)
+			}
 		}
 		if err := extractEntry(ctx, f, absOutDir, destPaths[i], entry, opts.Key, opts.SlotKey); err != nil {
 			return fmt.Errorf("extract %q: %w", entry.Name, err)

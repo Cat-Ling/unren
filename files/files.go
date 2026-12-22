@@ -33,7 +33,7 @@ type QuickSaveConfig struct {
 
 // GetRPYTemplated returns the content of a templated RPY file
 // after applying the provided data.
-func GetRPYTemplated(filename string, data interface{}) ([]byte, error) {
+func GetRPYTemplated(filename string, data QuickSaveConfig) ([]byte, error) {
 	content, err := rpyFiles.ReadFile("rpy/" + filename)
 	if err != nil {
 		return nil, err
@@ -54,15 +54,17 @@ func GetRPYTemplated(filename string, data interface{}) ([]byte, error) {
 
 // RPYFiles contains the standard RPY file names used by UnRen.
 var RPYFiles = struct {
-	Dev      string
-	Quick    string
-	Skip     string
-	Rollback string
+	Dev          string
+	Quick        string
+	Skip         string
+	Rollback     string
+	SaveLocation string
 }{
-	Dev:      "unren-dev.rpy",
-	Quick:    "unren-quick.rpy.tmpl",
-	Skip:     "unren-skip.rpy",
-	Rollback: "unren-rollback.rpy",
+	Dev:          "unren-dev.rpy",
+	Quick:        "unren-quick.rpy.tmpl",
+	Skip:         "unren-skip.rpy",
+	Rollback:     "unren-rollback.rpy",
+	SaveLocation: "unren-save-location.rpy",
 }
 
 // ExtractUnrpyc extracts the unrpyc decompiler files to the specified directory.

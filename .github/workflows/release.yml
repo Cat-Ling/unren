@@ -36,8 +36,14 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - name: Run tests and vet
+      - name: Check formatting, vet, and tests
         run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
           go vet ./...
           go test -race ./...
 
@@ -80,17 +86,12 @@ jobs:
           echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
           echo "New version: $NEW_VERSION"
 
-      - name: Update version in main.go
-        run: |
-          NEW_VERSION="${{ steps.calc_version.outputs.new_version }}"
-          VERSION_NUM="${NEW_VERSION#v}"
-          sed -i "s/var version = \".*\"/var version = \"$VERSION_NUM\"/" main.go
-          echo "Updated main.go to version $VERSION_NUM"
-
       - name: Run build script
+        env:
+          VERSION: ${{ steps.calc_version.outputs.new_version }}
         run: |
           chmod +x build.sh
-          ./build.sh
+          VERSION="${VERSION#v}" ./build.sh
 
       - name: Get commit info
         id: commit_info
@@ -111,7 +112,7 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.calc_version.outputs.new_version }}
           name: UnRen-Go ${{ steps.calc_version.outputs.new_version }}
@@ -135,6 +136,8 @@ jobs:
             | Linux | ARM | `unren-go-linux-arm` |
             | macOS | x64 | `unren-go-macos-x64` |
             | macOS | ARM64 | `unren-go-macos-arm64` |
+
+            Checksums and license notices are attached in `SHA256SUMS.txt`, `LICENSE`, and `THIRD_PARTY_LICENSES.md`.
           files: |
             dist/*
           draft: false

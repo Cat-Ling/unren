@@ -9,6 +9,7 @@ VERSION="${VERSION:-$(sed -n 's/^var version = "\(.*\)"/\1/p' main.go)}"
 OUTPUT_DIR="dist"
 BINARY_NAME="unren-go"
 
+rm -rf "$OUTPUT_DIR"
 mkdir -p "$OUTPUT_DIR"
 
 echo "Building UnRen-Go v${VERSION} for all platforms..."
@@ -35,7 +36,7 @@ for target in "${TARGETS[@]}"; do
     output="${OUTPUT_DIR}/${BINARY_NAME}-${suffix}"
     echo "  Building ${output}..."
 
-    if CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags="-s -w -X main.version=${VERSION}" -o "$output" .; then
+    if CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$output" .; then
         size=$(ls -lh "$output" | awk '{print $5}')
         echo "    OK ${output} (${size})"
     else
@@ -50,5 +51,16 @@ if [ "$failures" -gt 0 ]; then
     exit 1
 fi
 
-echo "Build complete! Binaries in ${OUTPUT_DIR}/"
+cp LICENSE THIRD_PARTY_LICENSES.md "${OUTPUT_DIR}/"
+
+(
+    cd "$OUTPUT_DIR"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum ${BINARY_NAME}-* LICENSE THIRD_PARTY_LICENSES.md > SHA256SUMS.txt
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 ${BINARY_NAME}-* LICENSE THIRD_PARTY_LICENSES.md > SHA256SUMS.txt
+    fi
+)
+
+echo "Build complete! Artifacts in ${OUTPUT_DIR}/"
 ls -la "$OUTPUT_DIR/"

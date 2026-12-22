@@ -2,8 +2,12 @@ package detector
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/unren/unren-go/utils"
@@ -85,14 +89,49 @@ func DetectGame(dir string) (*GameInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan %s for .rpyc files: %w", info.GameDir, err)
 	}
+	// Match Ren'Py's descending archive loader priority so higher-priority archives extract first.
+	sort.Sort(sort.Reverse(sort.StringSlice(rpaFiles)))
 	info.RPAFiles = rpaFiles
 	info.RPYCFiles = rpycFiles
 
 	return info, nil
 }
 
+var (
+	vcVersionTupleRe  = regexp.MustCompile(`(?m)^\s*version_tuple\s*=\s*\(\s*(\d+)\s*,`)
+	vcVersionStringRe = regexp.MustCompile(`(?m)^\s*version\s*=\s*['"](\d+)\.`)
+)
+
+// parseVCVersionMajor reads renpy/vc_version.py (when present) and extracts the Ren'Py major version.
+func parseVCVersionMajor(rootDir string) int {
+	vcPath := filepath.Join(rootDir, "renpy", "vc_version.py")
+	f, err := os.Open(vcPath)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	if err != nil {
+		return 0
+	}
+	text := string(raw)
+	for _, re := range []*regexp.Regexp{vcVersionTupleRe, vcVersionStringRe} {
+		if m := re.FindStringSubmatch(text); len(m) == 2 {
+			if major, convErr := strconv.Atoi(m[1]); convErr == nil && major >= 6 {
+				return major
+			}
+		}
+	}
+	return 0
+}
+
 // detectRenPyVersion attempts to infer the Ren'Py major version (8 for Python 3, 7 for Python 2).
 func detectRenPyVersion(info *GameInfo) int {
+	if major := parseVCVersionMajor(info.RootDir); major > 0 {
+		return major
+	}
+
 	if info.HasLib {
 		entries, err := os.ReadDir(info.LibDir)
 		if err == nil {

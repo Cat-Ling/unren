@@ -727,3 +727,57 @@ func TestHardeningRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestSkipExistingPreservesLooseFilesAndArchivePriority(t *testing.T) {
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing loose file must win over archives when SkipExisting is true.
+	loosePath := filepath.Join(outDir, "loose.txt")
+	if err := os.WriteFile(loosePath, []byte("loose-wins"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// High-priority archive (z.rpa) and low-priority archive (a.rpa) share shared.txt.
+	zRPA := buildTestRPA(t, "RPA-3.0", 0x12345678, map[string][]byte{
+		"loose.txt":  []byte("from-z"),
+		"shared.txt": []byte("z-wins"),
+	}, nil)
+	aRPA := buildTestRPA(t, "RPA-3.0", 0x87654321, map[string][]byte{
+		"shared.txt": []byte("a-loses"),
+		"only_a.txt": []byte("from-a"),
+	}, nil)
+
+	opts := ExtractOptions{SkipExisting: true}
+	if err := ExtractWithOptions(zRPA, outDir, opts); err != nil {
+		t.Fatalf("extract z.rpa: %v", err)
+	}
+	if err := ExtractWithOptions(aRPA, outDir, opts); err != nil {
+		t.Fatalf("extract a.rpa: %v", err)
+	}
+
+	gotLoose, _ := os.ReadFile(loosePath)
+	if string(gotLoose) != "loose-wins" {
+		t.Fatalf("loose.txt = %q, want %q", string(gotLoose), "loose-wins")
+	}
+	gotShared, _ := os.ReadFile(filepath.Join(outDir, "shared.txt"))
+	if string(gotShared) != "z-wins" {
+		t.Fatalf("shared.txt = %q, want %q", string(gotShared), "z-wins")
+	}
+	gotOnlyA, _ := os.ReadFile(filepath.Join(outDir, "only_a.txt"))
+	if string(gotOnlyA) != "from-a" {
+		t.Fatalf("only_a.txt = %q, want %q", string(gotOnlyA), "from-a")
+	}
+
+	// With SkipExisting: false (--force), archive overwrites loose.txt.
+	if err := ExtractWithOptions(zRPA, outDir, ExtractOptions{SkipExisting: false}); err != nil {
+		t.Fatalf("force extract z.rpa: %v", err)
+	}
+	gotLooseForce, _ := os.ReadFile(loosePath)
+	if string(gotLooseForce) != "from-z" {
+		t.Fatalf("force loose.txt = %q, want %q", string(gotLooseForce), "from-z")
+	}
+}
