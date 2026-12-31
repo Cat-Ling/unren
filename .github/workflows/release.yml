@@ -1,25 +1,32 @@
 name: Build and Release
 
 on:
-  workflow_dispatch:
-    inputs:
-      bump_type:
-        description: 'Version bump type'
-        required: true
-        default: 'patch'
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
   push:
     branches: [main, master]
     paths-ignore:
       - '*.md'
       - '.gitignore'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Explicit release tag (e.g. v1.0.1). Leave empty for rolling nightly.'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Publish binaries to GitHub Releases'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   build-and-release:
@@ -35,6 +42,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
+          cache: false
 
       - name: Check formatting, vet, and tests
         run: |
@@ -47,100 +55,190 @@ jobs:
           go vet ./...
           go test -race ./...
 
-      - name: Get latest tag
-        id: get_tag
+      - name: Determine release version
+        id: version
         run: |
-          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
-          echo "latest_tag=$LATEST_TAG" >> $GITHUB_OUTPUT
-          echo "Latest tag: $LATEST_TAG"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          INPUT_TAG="${{ github.event.inputs.release_tag }}"
 
-      - name: Calculate new version
-        id: calc_version
-        run: |
-          LATEST="${{ steps.get_tag.outputs.latest_tag }}"
-          VERSION=${LATEST#v}
-
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
-
-          BUMP_TYPE="${{ github.event.inputs.bump_type }}"
-          if [ -z "$BUMP_TYPE" ]; then
-            BUMP_TYPE="patch"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RELEASE_MODE="tag"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            BUILD_VERSION="${RELEASE_TAG#v}"
+          elif [ -n "$INPUT_TAG" ]; then
+            if [[ "$INPUT_TAG" =~ [[:space:]] ]]; then
+              echo "Invalid release_tag (contains whitespace): $INPUT_TAG" >&2
+              exit 1
+            fi
+            RELEASE_MODE="tag"
+            if [[ "$INPUT_TAG" == v* ]]; then
+              RELEASE_TAG="$INPUT_TAG"
+            else
+              RELEASE_TAG="v${INPUT_TAG}"
+            fi
+            BUILD_VERSION="${RELEASE_TAG#v}"
+          else
+            RELEASE_MODE="nightly"
+            RELEASE_TAG="nightly"
+            BUILD_VERSION="nightly-${SHORT_SHA}"
           fi
 
-          case $BUMP_TYPE in
-            major)
-              MAJOR=$((MAJOR + 1))
-              MINOR=0
-              PATCH=0
-              ;;
-            minor)
-              MINOR=$((MINOR + 1))
-              PATCH=0
-              ;;
-            patch)
-              PATCH=$((PATCH + 1))
-              ;;
-          esac
-
-          NEW_VERSION="v${MAJOR}.${MINOR}.${PATCH}"
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-          echo "New version: $NEW_VERSION"
+          {
+            echo "release_mode=${RELEASE_MODE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "build_version=${BUILD_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+          echo "mode=${RELEASE_MODE} tag=${RELEASE_TAG} version=${BUILD_VERSION}"
 
       - name: Run build script
         env:
-          VERSION: ${{ steps.calc_version.outputs.new_version }}
+          VERSION: ${{ steps.version.outputs.build_version }}
         run: |
           chmod +x build.sh
-          VERSION="${VERSION#v}" ./build.sh
+          VERSION="$VERSION" ./build.sh
 
-      - name: Get commit info
-        id: commit_info
-        run: |
-          COMMIT_TITLE=$(git log -1 --pretty=format:'%s')
-          COMMIT_MESSAGE=$(git log -1 --pretty=format:'%b')
-          COMMIT_SHA=$(git rev-parse --short HEAD)
-          COMMIT_AUTHOR=$(git log -1 --pretty=format:'%an')
-
-          echo "title=$COMMIT_TITLE" >> $GITHUB_OUTPUT
-          echo "sha=$COMMIT_SHA" >> $GITHUB_OUTPUT
-          echo "author=$COMMIT_AUTHOR" >> $GITHUB_OUTPUT
-
-          {
-            echo 'message<<EOF'
-            echo "$COMMIT_MESSAGE"
-            echo 'EOF'
-          } >> $GITHUB_OUTPUT
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.calc_version.outputs.new_version }}
-          name: UnRen-Go ${{ steps.calc_version.outputs.new_version }}
-          body: |
-            ## ${{ steps.commit_info.outputs.title }}
-
-            ${{ steps.commit_info.outputs.message }}
-
-            **Commit:** [`${{ steps.commit_info.outputs.sha }}`](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
-
-            ### Downloads
-
-            | Platform | Architecture | File |
-            |----------|--------------|------|
-            | Windows | x64 | `unren-go-windows-x64.exe` |
-            | Windows | x86 | `unren-go-windows-x86.exe` |
-            | Windows | ARM64 | `unren-go-windows-arm64.exe` |
-            | Linux | x64 | `unren-go-linux-x64` |
-            | Linux | x86 | `unren-go-linux-x86` |
-            | Linux | ARM64 | `unren-go-linux-arm64` |
-            | Linux | ARM | `unren-go-linux-arm` |
-            | macOS | x64 | `unren-go-macos-x64` |
-            | macOS | ARM64 | `unren-go-macos-arm64` |
-
-            Checksums and license notices are attached in `SHA256SUMS.txt`, `LICENSE`, and `THIRD_PARTY_LICENSES.md`.
-          files: |
-            dist/*
-          draft: false
-          prerelease: false
+      - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish_release != 'false' }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ steps.version.outputs.release_mode }}
+          TAG: ${{ steps.version.outputs.release_tag }}
+          BUILD_VERSION: ${{ steps.version.outputs.build_version }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_DATE=$(date -u +'%Y-%m-%d %H:%M UTC')
+
+          write_downloads() {
+            cat <<'EOF'
+          ### Downloads
+
+          | Platform | Architecture | File |
+          |----------|--------------|------|
+          | Windows | x64 | `unren-go-windows-x64.exe` |
+          | Windows | x86 | `unren-go-windows-x86.exe` |
+          | Windows | ARM64 | `unren-go-windows-arm64.exe` |
+          | Linux | x64 | `unren-go-linux-x64` |
+          | Linux | x86 | `unren-go-linux-x86` |
+          | Linux | ARM64 | `unren-go-linux-arm64` |
+          | Linux | ARM | `unren-go-linux-arm` |
+          | macOS | x64 | `unren-go-macos-x64` |
+          | macOS | ARM64 | `unren-go-macos-arm64` |
+
+          Checksums and license notices: `SHA256SUMS.txt`, `LICENSE`, `THIRD_PARTY_LICENSES.md`.
+          EOF
+          }
+
+          publish_nightly() {
+            local title="$1"
+            local notes_file="$2"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            gh release delete "nightly" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+            git tag -d "nightly" 2>/dev/null || true
+            git tag -f "nightly" "$GITHUB_SHA"
+            git push origin "refs/tags/nightly" --force
+            gh release create "nightly" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              dist/*
+          }
+
+          if [ "$RELEASE_MODE" = "tag" ]; then
+            if [[ "$TAG" == *-* ]]; then
+              RELEASE_FLAGS="--prerelease --latest=false"
+            else
+              RELEASE_FLAGS="--latest"
+            fi
+
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)
+            else
+              PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+            fi
+
+            {
+              if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+                if [ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" = "tag" ]; then
+                  TAG_MSG=$(git tag -l --format='%(contents)' "${TAG}" | sed -e '/./,$!d')
+                  COMMIT_SUBJ=$(git log -1 --pretty=format:'%s' "${TAG}^{commit}")
+                  if [ -n "$TAG_MSG" ] && [ "$TAG_MSG" != "$COMMIT_SUBJ" ]; then
+                    printf '%s\n\n' "$TAG_MSG"
+                  fi
+                fi
+              fi
+
+              echo "## What's Changed"
+              if [ -n "$PREV_TAG" ]; then
+                COMMITS=$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..${GITHUB_SHA}")
+              else
+                COMMITS=$(git log --no-merges -n 50 --pretty=format:'- %s (%h)' "$GITHUB_SHA")
+              fi
+              if [ -n "$COMMITS" ]; then
+                printf '%s\n\n' "$COMMITS"
+              else
+                echo "- No code changes since previous release."
+                echo ""
+              fi
+
+              write_downloads
+              echo ""
+              echo "Commit: [\`${SHORT_SHA}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) (${BUILD_DATE})"
+              if [ -n "$PREV_TAG" ]; then
+                echo "Compare: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+              fi
+            } > release_notes.md
+
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+            # shellcheck disable=SC2086
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "UnRen-Go ${TAG}" \
+              --notes-file release_notes.md \
+              $RELEASE_FLAGS \
+              dist/*
+
+            # Keep rolling nightly at or ahead of any tag release on main.
+            git fetch origin main --tags --force 2>/dev/null || true
+            if git merge-base --is-ancestor "$GITHUB_SHA" origin/main 2>/dev/null; then
+              if ! git rev-parse -q --verify "refs/tags/nightly" >/dev/null \
+                || ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/tags/nightly" 2>/dev/null; then
+                {
+                  echo "> [!NOTE]"
+                  echo "> Synced with \`${TAG}\` (\`${SHORT_SHA}\`, ${BUILD_DATE})."
+                  echo ""
+                  write_downloads
+                } > nightly_notes.md
+                publish_nightly "UnRen-Go Nightly (${SHORT_SHA})" nightly_notes.md
+              fi
+            fi
+          else
+            LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+            {
+              echo "> [!WARNING]"
+              echo "> Rolling nightly pre-release from \`main\` at \`${SHORT_SHA}\` (${BUILD_DATE})."
+              echo ""
+              echo "## Changes Since ${LAST_TAG:-Previous Commits}"
+              if [ -n "$LAST_TAG" ]; then
+                COMMITS=$(git log --no-merges --pretty=format:'- %s (%h)' "${LAST_TAG}..${GITHUB_SHA}")
+                if [ -z "$COMMITS" ]; then
+                  COMMITS=$(git log --no-merges -n 1 --pretty=format:'- %s (%h)' "$GITHUB_SHA")
+                fi
+              else
+                COMMITS=$(git log --no-merges -n 20 --pretty=format:'- %s (%h)' "$GITHUB_SHA")
+              fi
+              printf '%s\n\n' "$COMMITS"
+
+              write_downloads
+              if [ -n "$LAST_TAG" ]; then
+                echo ""
+                echo "Compare: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${LAST_TAG}...${SHORT_SHA}"
+              fi
+            } > release_notes.md
+
+            publish_nightly "UnRen-Go Nightly (${SHORT_SHA})" release_notes.md
+          fi
