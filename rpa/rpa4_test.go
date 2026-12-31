@@ -463,3 +463,87 @@ func TestSealedRPA4PreFlightNoPartialWritesAndSchemaChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestSealedKeySanityMagicsAndTierPreference(t *testing.T) {
+	// BMP requires 14-byte header with zeroed reserved bytes [6:10].
+	validBMP := []byte{'B', 'M', 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00}
+	if !hasAnyImageMagic(validBMP) {
+		t.Fatal("expected valid BMP header to be accepted")
+	}
+	if hasAnyImageMagic([]byte("BM")) {
+		t.Fatal("expected truncated 2-byte BM to be rejected")
+	}
+	badBMP := append([]byte{}, validBMP...)
+	badBMP[6] = 0x01
+	if hasAnyImageMagic(badBMP) {
+		t.Fatal("expected BMP with non-zero reserved bytes to be rejected")
+	}
+
+	// MP3 frame sync requires valid MPEG version, layer, bitrate, and sample rate bits.
+	if !hasAnyAudioMagic([]byte{0xff, 0xfb, 0x90, 0x00}) {
+		t.Fatal("expected valid MPEG-1 Layer III header to be accepted")
+	}
+	for _, invalid := range [][]byte{
+		{0xff, 0xe0},             // too short
+		{0xff, 0xeb, 0x90, 0x00}, // reserved version (0x08)
+		{0xff, 0xf9, 0x90, 0x00}, // reserved layer (0x00)
+		{0xff, 0xfb, 0xf0, 0x00}, // invalid bitrate (0xf0)
+		{0xff, 0xfb, 0x9c, 0x00}, // reserved sample rate (0x0c)
+	} {
+		if hasAnyAudioMagic(invalid) {
+			t.Fatalf("expected invalid MP3 header %x to be rejected", invalid)
+		}
+	}
+
+	key := bytes.Repeat([]byte{0x5a}, 32)
+	nonce := bytes.Repeat([]byte{0x07}, 12)
+	seal := func(plain []byte) []byte {
+		ct := make([]byte, len(plain))
+		if err := chacha20XOR(ct, plain, key, nonce, 0); err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		b.Write(rpa4MemberMagic)
+		b.Write(nonce)
+		b.Write(ct)
+		return b.Bytes()
+	}
+
+	// Build an archive with:
+	// - a_sound.mp3 (weak tier, valid header even under wrong key? No, simulate wrong content in strong tier)
+	// - b_good.png (strong tier #1, valid PNG)
+	// - c_bad.rpyc (strong tier #2, invalid header)
+	mp3Blob := seal([]byte{0xff, 0xfb, 0x90, 0x00, 0x00, 0x00})
+	pngBlob := seal([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00})
+	badRpycBlob := seal([]byte("not-a-valid-rpyc-header"))
+
+	var data bytes.Buffer
+	var entries []Entry
+	add := func(name string, blob []byte) {
+		off := int64(data.Len())
+		data.Write(blob)
+		entries = append(entries, Entry{
+			Name:   name,
+			Sealed: true,
+			Chunks: []Chunk{{Offset: off, Length: int64(len(blob))}},
+		})
+	}
+	add("a_sound.mp3", mp3Blob)
+	add("b_good.png", pngBlob)
+	add("c_bad.rpyc", badRpycBlob)
+
+	tmp := filepath.Join(t.TempDir(), "sanity.bin")
+	if err := os.WriteFile(tmp, data.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// Strong tier checks both b_good.png and c_bad.rpyc, catching c_bad.rpyc.
+	if err := verifySealedKeySanity(f, entries, key); err == nil || !strings.Contains(err.Error(), "c_bad.rpyc") {
+		t.Fatalf("expected strong-tier check to reject c_bad.rpyc, got %v", err)
+	}
+}

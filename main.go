@@ -21,7 +21,7 @@ import (
 	"github.com/unren/unren-go/utils"
 )
 
-var version = "0.0.6"
+var version = "0.0.11"
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
@@ -65,28 +65,28 @@ func run(rawArgs []string) int {
 		fmt.Fprintf(w, "UnRen-Go v%s\n", version)
 		fmt.Fprintf(w, "Usage: %s [options] [game_directory]\n\n", prog)
 
-		fmt.Fprintln(w, "General Options:")
-		fmt.Fprintln(w, "  -h, --help             Show this help message")
-		fmt.Fprintln(w, "  -v, --version          Show version information")
+		fmt.Fprintln(w, "General:")
+		fmt.Fprintln(w, "  -h, --help             Show help")
+		fmt.Fprintln(w, "  -v, --version          Show version")
 
 		fmt.Fprintln(w, "\nActions:")
-		fmt.Fprintln(w, "  -e, --extract          Extract RPA packages")
-		fmt.Fprintln(w, "  -l, --list             List contents of RPA packages without extracting")
-		fmt.Fprintln(w, "  -d, --decompile        Decompile RPYC/RPYMC files")
-		fmt.Fprintln(w, "  -a, --all              Perform ALL actions (extract, decompile, apply all patches)")
+		fmt.Fprintln(w, "  -e, --extract          Extract RPA archives")
+		fmt.Fprintln(w, "  -l, --list             List RPA archive contents")
+		fmt.Fprintln(w, "  -d, --decompile        Decompile .rpyc/.rpymc files")
+		fmt.Fprintln(w, "  -a, --all              Extract, decompile, and apply standard patches (excludes --save-local)")
 
 		fmt.Fprintln(w, "\nPatches:")
-		fmt.Fprintln(w, "  --console              Enable Developer Console (SHIFT+O) and Menu (SHIFT+D)")
-		fmt.Fprintln(w, "  --quicksave            Enable Quick Save and Quick Load")
+		fmt.Fprintln(w, "  --console              Enable developer console (SHIFT+O) and dev menu (SHIFT+D)")
+		fmt.Fprintln(w, "  --quicksave            Enable Quick Save/Load")
 		fmt.Fprintln(w, "  --quicksave-key KEY    Ren'Py key constant for Quick Save (default: K_F5)")
 		fmt.Fprintln(w, "  --quickload-key KEY    Ren'Py key constant for Quick Load (default: K_F9)")
-		fmt.Fprintln(w, "  --skip                 Force enable skipping of unseen content")
-		fmt.Fprintln(w, "  --rollback             Force enable rollback (scroll wheel)")
+		fmt.Fprintln(w, "  --skip                 Skip unseen text")
+		fmt.Fprintln(w, "  --rollback             Enable rollback (scroll wheel)")
 		fmt.Fprintln(w, "  --save-local           Redirect desktop saves to game/saves")
 
-		fmt.Fprintln(w, "\nAdvanced:")
-		fmt.Fprintln(w, "  -c, --clean            Remove source files (.rpa/.rpyc) after SUCCESSFUL extraction/decompilation")
-		fmt.Fprintln(w, "  -f, --force            Overwrite existing files during extraction and decompilation")
+		fmt.Fprintln(w, "\nOptions:")
+		fmt.Fprintln(w, "  -c, --clean            Remove .rpa/.rpyc/.rpymc files after successful extraction/decompilation")
+		fmt.Fprintln(w, "  -f, --force            Overwrite existing files during extraction/decompilation")
 		fmt.Fprintln(w, "  --rpa-key HEX          64-hex-char ChaCha20 key for sealed RPA-4.0 archives")
 		fmt.Fprintln(w, "  --slot-key HEX         64-hex-char ChaCha20 key for unsealing encrypted .rpyc/.rpymc slots")
 
@@ -184,13 +184,13 @@ func run(rawArgs []string) int {
 		if automationMode || isHeadless() {
 			fmt.Fprintln(os.Stderr)
 			if _, isNotFound := err.(*detector.GameNotFoundError); isNotFound {
-				fmt.Fprintf(os.Stderr, "   ! Error: Cannot locate game files, unable to continue.\n")
+				fmt.Fprintf(os.Stderr, "   ! Error: No Ren'Py game found.\n")
 			} else {
 				fmt.Fprintf(os.Stderr, "   ! Error: %v\n", err)
 			}
 			fmt.Fprintf(os.Stderr, "     Path: %s\n", gameDir)
 			if !automationMode {
-				fmt.Fprintln(os.Stderr, "     Non-interactive environment detected; pass CLI flags (e.g. --all /path/to/game).")
+				fmt.Fprintln(os.Stderr, "     Non-interactive mode requires action flags (e.g. --all /path/to/game).")
 			}
 			fmt.Fprintln(os.Stderr)
 			return 1
@@ -198,16 +198,16 @@ func run(rawArgs []string) int {
 
 		utils.ClearTerminal()
 		fmt.Println()
-		fmt.Printf("   ! Error: Cannot locate game files in: %s\n", gameDir)
+		fmt.Printf("   ! Error: No Ren'Py game found in: %s\n", gameDir)
 		fmt.Println()
 
-		fmt.Println("  Recovery Options:")
+		fmt.Println("  Options:")
 		fmt.Println("    1) Browse for game directory")
-		fmt.Println("    2) Show Help")
+		fmt.Println("    2) Show help")
 		fmt.Println("    3) Exit")
 		fmt.Println()
 
-		option, ok := readInput("Enter number 1-3 (or drag & drop folder): ")
+		option, ok := readInput("Select 1-3 (or paste game directory path): ")
 		if !ok {
 			return 1
 		}
@@ -244,10 +244,7 @@ func run(rawArgs []string) int {
 
 	if automationMode {
 		if all {
-			if !handleAllOptionsWithKeys(game, clean, force, patchCfg, rpaKey, slotKey) {
-				return 1
-			}
-			return 0
+			extract, decompile, console, quicksave, skip, rollback = true, true, true, true, true, true
 		}
 
 		ok := true
@@ -301,8 +298,7 @@ func run(rawArgs []string) int {
 	}
 
 	if isHeadless() {
-		fmt.Fprintln(os.Stderr, "   ! Error: Non-interactive environment detected and no action flags were given.")
-		fmt.Fprintln(os.Stderr, "     Pass CLI flags such as -e, -d, --all, --console, --quicksave, --skip, or --rollback.")
+		fmt.Fprintln(os.Stderr, "   ! Error: Non-interactive mode requires action flags (e.g. -e, -d, --all, --console).")
 		return 1
 	}
 
@@ -312,7 +308,7 @@ func run(rawArgs []string) int {
 		printBanner()
 		printGameInfo(game)
 		printMenu()
-		option, ok := readInput("Enter number 1-9 (or any other key to Exit): ")
+		option, ok := readInput("Select 1-9 (other key to exit): ")
 		if !ok {
 			return 0
 		}
@@ -346,10 +342,10 @@ func run(rawArgs []string) int {
 		fmt.Println()
 		printSeparator()
 		fmt.Println()
-		fmt.Println("  Finished!")
+		fmt.Println("  Done.")
 		fmt.Println()
 
-		again, ok := readInput("Enter \"1\" to go back to the menu, or any other key to exit: ")
+		again, ok := readInput("1 for menu, any other key to exit: ")
 		if !ok || again != "1" {
 			return 0
 		}
@@ -441,32 +437,32 @@ func printGameInfo(game *detector.GameInfo) {
 		}
 		fmt.Println(")")
 	}
-	fmt.Printf("  RPA Archives: %d found\n", len(game.RPAFiles))
-	fmt.Printf("  RPYC Files:   %d found\n", len(game.RPYCFiles))
+	fmt.Printf("  RPA Archives: %d\n", len(game.RPAFiles))
+	fmt.Printf("  RPYC/RPYMC:   %d\n", len(game.RPYCFiles))
 	fmt.Println()
 	printSeparator()
 	fmt.Println()
 }
 
 func printMenu() {
-	fmt.Println("  Available Options:")
-	fmt.Println("    1) Extract RPA packages (in game folder)")
-	fmt.Println("    2) Decompile rpyc files (in game folder)")
+	fmt.Println("  Options:")
+	fmt.Println("    1) Extract RPA archives")
+	fmt.Println("    2) Decompile .rpyc/.rpymc files")
 	fmt.Println()
-	fmt.Println("    3) Enable Console and Developer Menu")
-	fmt.Println("    4) Enable Quick Save and Quick Load")
-	fmt.Println("    5) Force enable skipping of unseen content")
-	fmt.Println("    6) Force enable rollback (scroll wheel)")
+	fmt.Println("    3) Enable developer console and dev menu")
+	fmt.Println("    4) Enable Quick Save/Load")
+	fmt.Println("    5) Skip unseen text")
+	fmt.Println("    6) Enable rollback (scroll wheel)")
 	fmt.Println()
-	fmt.Println("    7) Options 3-6")
-	fmt.Println("    8) Options 1-6")
+	fmt.Println("    7) Standard patches (options 3-6)")
+	fmt.Println("    8) Extract, decompile, and standard patches (options 1-6)")
 	fmt.Println("    9) Redirect desktop saves to game/saves")
 	fmt.Println()
 }
 
 func handleListRPA(game *detector.GameInfo) bool {
 	if !game.HasRPAFiles() {
-		fmt.Println("  There were no .rpa files to list.")
+		fmt.Println("  No .rpa archives found.")
 		return true
 	}
 	totalErrors := 0
@@ -495,7 +491,7 @@ func handleListRPA(game *detector.GameInfo) bool {
 
 func handleExtractRPAWithKeys(game *detector.GameInfo, clean bool, force bool, key, slotKey []byte) bool {
 	if !game.HasRPAFiles() {
-		fmt.Println("  There were no .rpa files to unpack.")
+		fmt.Println("  No .rpa archives found.")
 		return true
 	}
 
@@ -512,7 +508,7 @@ func handleExtractRPAWithKeys(game *detector.GameInfo, clean bool, force bool, k
 		if info, statErr := os.Stat(rpaPath); statErr == nil {
 			sizeStr = utils.FormatBytes(info.Size())
 		}
-		fmt.Printf("    + Unpacking \"%s\" - %s\n", relPath, sizeStr)
+		fmt.Printf("    + Extracting \"%s\" (%s)\n", relPath, sizeStr)
 
 		opts := rpa.ExtractOptions{
 			Key:            key,
@@ -528,23 +524,26 @@ func handleExtractRPAWithKeys(game *detector.GameInfo, clean bool, force bool, k
 
 	fmt.Println()
 	if totalErrors > 0 {
-		fmt.Fprintf(os.Stderr, "  Extraction complete with %d errors.\n", totalErrors)
+		fmt.Fprintf(os.Stderr, "  Extraction finished with %d error(s).\n", totalErrors)
 	} else {
 		fmt.Println("  Extraction complete.")
 
 		if clean {
 			fmt.Println()
-			fmt.Println("  Cleaning up RPA files...")
+			fmt.Println("  Removing .rpa archives...")
 			cleaned := 0
+			var remaining []string
 			for _, rpaPath := range game.RPAFiles {
 				if err := os.Remove(rpaPath); err == nil {
 					cleaned++
 				} else {
 					fmt.Fprintf(os.Stderr, "    ! Failed to remove %s: %v\n", filepath.Base(rpaPath), err)
+					remaining = append(remaining, rpaPath)
 					totalErrors++
 				}
 			}
-			fmt.Printf("    Removed %d .rpa file(s).\n", cleaned)
+			game.RPAFiles = remaining
+			fmt.Printf("    Removed %d .rpa archive(s).\n", cleaned)
 		}
 	}
 
@@ -552,7 +551,7 @@ func handleExtractRPAWithKeys(game *detector.GameInfo, clean bool, force bool, k
 	if found, err := utils.FindFilesWithExtensions(game.GameDir, ".rpyc", ".rpymc"); err == nil {
 		game.RPYCFiles = found
 	} else {
-		fmt.Fprintf(os.Stderr, "    ! Failed to refresh .rpyc list: %v\n", err)
+		fmt.Fprintf(os.Stderr, "    ! Failed to refresh .rpyc/.rpymc list: %v\n", err)
 		totalErrors++
 	}
 
@@ -561,7 +560,7 @@ func handleExtractRPAWithKeys(game *detector.GameInfo, clean bool, force bool, k
 
 func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 	if !game.HasRPYCFiles() {
-		fmt.Println("  There were no .rpyc files to decompile.")
+		fmt.Println("  No .rpyc/.rpymc files found.")
 		return true
 	}
 
@@ -570,7 +569,7 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 	r, err := runner.NewRunner(game)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "    ! Failed to find Python interpreter: %v\n", err)
-		fmt.Fprintln(os.Stderr, "    ! RPYC decompilation requires the game's bundled Python interpreter or Python on PATH.")
+		fmt.Fprintln(os.Stderr, "    ! Decompilation requires the game's bundled Python or Python on PATH.")
 		return false
 	}
 	defer r.Cleanup()
@@ -582,7 +581,7 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 	fmt.Printf("    Using %s\n", pyVersion)
 	fmt.Println()
 
-	fmt.Println("  Searching for rpyc files...")
+	fmt.Println("  Decompiling .rpyc/.rpymc files...")
 	fmt.Println()
 
 	res, err := r.DecompileAllRPYCContext(runCtx, force)
@@ -595,13 +594,13 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 	fmt.Print("  Summary: ")
 	var parts []string
 	if res.Success > 0 {
-		parts = append(parts, fmt.Sprintf("(%d) files newly decompiled", res.Success))
-	}
-	if res.Failed > 0 {
-		parts = append(parts, fmt.Sprintf("(%d) files failed to decompile", res.Failed))
+		parts = append(parts, fmt.Sprintf("%d decompiled", res.Success))
 	}
 	if res.Skipped > 0 {
-		parts = append(parts, fmt.Sprintf("(%d) decompiled files already exist", res.Skipped))
+		parts = append(parts, fmt.Sprintf("%d skipped", res.Skipped))
+	}
+	if res.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", res.Failed))
 	}
 	if len(parts) == 0 {
 		fmt.Println("No files processed")
@@ -612,27 +611,38 @@ func handleDecompileRPYC(game *detector.GameInfo, clean bool, force bool) bool {
 	cleanErrors := 0
 	if clean && res.Failed == 0 {
 		fmt.Println()
-		fmt.Println("  Cleaning up RPYC files...")
+		fmt.Println("  Removing .rpyc/.rpymc files...")
 		cleaned := 0
+		removed := make(map[string]bool, len(res.Cleanable))
 		for _, rpycPath := range res.Cleanable {
 			if err := os.Remove(rpycPath); err == nil {
 				cleaned++
+				removed[rpycPath] = true
 			} else {
 				fmt.Fprintf(os.Stderr, "    ! Failed to remove %s: %v\n", filepath.Base(rpycPath), err)
 				cleanErrors++
 			}
 		}
+		if len(removed) > 0 {
+			remaining := make([]string, 0, len(game.RPYCFiles))
+			for _, p := range game.RPYCFiles {
+				if !removed[p] {
+					remaining = append(remaining, p)
+				}
+			}
+			game.RPYCFiles = remaining
+		}
 		fmt.Printf("    Removed %d .rpyc/.rpymc file(s).\n", cleaned)
 	} else if clean && res.Failed > 0 {
 		fmt.Fprintln(os.Stderr)
-		fmt.Fprintf(os.Stderr, "  ! Skipping cleanup because %d files failed to decompile.\n", res.Failed)
+		fmt.Fprintf(os.Stderr, "  ! Skipping cleanup: %d file(s) failed to decompile.\n", res.Failed)
 	}
 
 	return res.Failed == 0 && cleanErrors == 0
 }
 
 func handleEnableConsole(game *detector.GameInfo, cfg *patcher.Config) bool {
-	fmt.Println("  Creating Developer/Console file...")
+	fmt.Println("  Writing unren-dev.rpy...")
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableConsole(); err != nil {
@@ -640,13 +650,13 @@ func handleEnableConsole(game *detector.GameInfo, cfg *patcher.Config) bool {
 		return false
 	}
 
-	fmt.Println("    + Console: SHIFT+O")
-	fmt.Println("    + Dev Menu: SHIFT+D")
+	fmt.Println("    + Developer console: SHIFT+O")
+	fmt.Println("    + Dev menu: SHIFT+D")
 	return true
 }
 
 func handleEnableQuickSave(game *detector.GameInfo, cfg *patcher.Config) bool {
-	fmt.Println("  Creating Quick Save/Quick Load file...")
+	fmt.Println("  Writing unren-quick.rpy...")
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableQuickSave(); err != nil {
@@ -654,14 +664,13 @@ func handleEnableQuickSave(game *detector.GameInfo, cfg *patcher.Config) bool {
 		return false
 	}
 
-	fmt.Println("    Hotkeys:")
 	fmt.Printf("    + Quick Save: %s\n", cfg.QuickSaveKey)
 	fmt.Printf("    + Quick Load: %s\n", cfg.QuickLoadKey)
 	return true
 }
 
 func handleEnableSkip(game *detector.GameInfo, cfg *patcher.Config) bool {
-	fmt.Println("  Creating skip file...")
+	fmt.Println("  Writing unren-skip.rpy...")
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableSkip(); err != nil {
@@ -669,12 +678,12 @@ func handleEnableSkip(game *detector.GameInfo, cfg *patcher.Config) bool {
 		return false
 	}
 
-	fmt.Println("    + You can now skip all text using TAB and CTRL keys")
+	fmt.Println("    + Skip unseen text: TAB (hold), CTRL (toggle)")
 	return true
 }
 
 func handleEnableSaveLocation(game *detector.GameInfo, cfg *patcher.Config) bool {
-	fmt.Println("  Creating game-local save location file...")
+	fmt.Println("  Writing unren-save-location.rpy...")
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableSaveLocation(); err != nil {
@@ -682,12 +691,12 @@ func handleEnableSaveLocation(game *detector.GameInfo, cfg *patcher.Config) bool
 		return false
 	}
 
-	fmt.Println("    + Desktop saves redirected to game/saves")
+	fmt.Println("    + Desktop saves: game/saves")
 	return true
 }
 
 func handleEnableRollback(game *detector.GameInfo, cfg *patcher.Config) bool {
-	fmt.Println("  Creating rollback file...")
+	fmt.Println("  Writing unren-rollback.rpy...")
 
 	p := patcher.New(game.GameDir, cfg)
 	if err := p.EnableRollback(); err != nil {
@@ -695,7 +704,7 @@ func handleEnableRollback(game *detector.GameInfo, cfg *patcher.Config) bool {
 		return false
 	}
 
-	fmt.Println("    + You can now rollback using the scrollwheel")
+	fmt.Println("    + Rollback: scroll wheel, Page Up")
 	return true
 }
 
@@ -732,7 +741,7 @@ func readInput(prompt string) (string, bool) {
 }
 
 func waitForKey() {
-	fmt.Print("            Press Enter to exit...")
+	fmt.Print("  Press Enter to exit...")
 	_, _ = stdinReader.ReadString('\n')
 }
 

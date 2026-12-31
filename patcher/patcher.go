@@ -1,5 +1,4 @@
-// Package patcher creates .rpy modification files for Ren'Py games.
-// It uses embedded templates for consistency and maintainability.
+// Package patcher writes UnRen .rpy patches into a game directory.
 package patcher
 
 import (

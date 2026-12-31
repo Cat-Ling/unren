@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -40,5 +42,38 @@ func TestReorderArgsSlotKey(t *testing.T) {
 	}
 	if _, err := reorderArgs([]string{"/path/to/game", "--slot-key"}); err == nil {
 		t.Fatal("expected error for dangling --slot-key")
+	}
+}
+
+func TestRunAllWithSaveLocalAndList(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "game")
+	if err := os.MkdirAll(gameDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := run([]string{"--all", "--save-local", root}); code != 0 {
+		t.Fatalf("run(--all --save-local) exited %d, want 0", code)
+	}
+
+	for _, name := range []string{
+		"unren-dev.rpy",
+		"unren-quick.rpy",
+		"unren-skip.rpy",
+		"unren-rollback.rpy",
+		"unren-save-location.rpy",
+	} {
+		if _, err := os.Stat(filepath.Join(gameDir, name)); err != nil {
+			t.Fatalf("expected patch file %s to be created: %v", name, err)
+		}
+	}
+
+	// Verify -l combined with --all runs cleanly (invalid RPA fails listing instead of being ignored).
+	badRPA := filepath.Join(gameDir, "bad.rpa")
+	if err := os.WriteFile(badRPA, []byte("not an archive"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"-l", "--all", root}); code == 0 {
+		t.Fatal("expected run(-l --all) to report failure on invalid bad.rpa instead of ignoring -l")
 	}
 }

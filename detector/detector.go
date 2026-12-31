@@ -15,24 +15,15 @@ import (
 
 // GameInfo contains detected information about a Ren'Py game.
 type GameInfo struct {
-	// Name of the game (for display purposes)
-	Name string
-	// RootDir is the game's root directory (where the executable is)
-	RootDir string
-	// GameDir is the game's "game" subdirectory
-	GameDir string
-	// RenPyVersion detected Ren'Py major version (7 or 8, 0 if unknown)
-	RenPyVersion int
-	// RPAFiles found in the game directory
-	RPAFiles []string
-	// RPYCFiles found in the game directory (.rpyc and .rpymc)
-	RPYCFiles []string
-	// HasLib indicates if lib/ directory exists
-	HasLib bool
-	// LibDir is the path to the lib/ directory
-	LibDir string
-	// HasRenPy indicates if renpy/ directory exists
-	HasRenPy bool
+	Name         string
+	RootDir      string
+	GameDir      string
+	RenPyVersion int // Major version (e.g. 7 or 8); 0 if unknown.
+	RPAFiles     []string
+	RPYCFiles    []string // Includes both .rpyc and .rpymc files.
+	HasLib       bool
+	LibDir       string
+	HasRenPy     bool
 }
 
 // DetectGame attempts to detect a Ren'Py game from the given directory.
@@ -98,8 +89,9 @@ func DetectGame(dir string) (*GameInfo, error) {
 }
 
 var (
-	vcVersionTupleRe  = regexp.MustCompile(`(?m)^\s*version_tuple\s*=\s*\(\s*(\d+)\s*,`)
-	vcVersionStringRe = regexp.MustCompile(`(?m)^\s*version\s*=\s*['"](\d+)\.`)
+	vcVersionTupleRe     = regexp.MustCompile(`(?m)^\s*version_tuple\s*=\s*\(\s*(\d+)\s*,`)
+	vcVersionStringRe    = regexp.MustCompile(`(?m)^\s*version\s*=\s*['"](\d+)\.`)
+	scriptVersionTupleRe = regexp.MustCompile(`^\s*\(\s*(\d+)\s*,`)
 )
 
 // parseVCVersionMajor reads renpy/vc_version.py (when present) and extracts the Ren'Py major version.
@@ -126,9 +118,33 @@ func parseVCVersionMajor(rootDir string) int {
 	return 0
 }
 
+// parseScriptVersionMajor reads game/script_version.txt (when present) and extracts the Ren'Py major version.
+func parseScriptVersionMajor(gameDir string) int {
+	svPath := filepath.Join(gameDir, "script_version.txt")
+	f, err := os.Open(svPath)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return 0
+	}
+	if m := scriptVersionTupleRe.FindSubmatch(raw); len(m) == 2 {
+		if major, convErr := strconv.Atoi(string(m[1])); convErr == nil && major >= 6 {
+			return major
+		}
+	}
+	return 0
+}
+
 // detectRenPyVersion attempts to infer the Ren'Py major version (8 for Python 3, 7 for Python 2).
 func detectRenPyVersion(info *GameInfo) int {
 	if major := parseVCVersionMajor(info.RootDir); major > 0 {
+		return major
+	}
+	if major := parseScriptVersionMajor(info.GameDir); major > 0 {
 		return major
 	}
 

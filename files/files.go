@@ -88,20 +88,16 @@ func ExtractUnrpyc(destDir string, python3 bool) error {
 		return err
 	}
 
-	// Create decompiler package directory
 	decompilerDir := filepath.Join(destDir, "decompiler")
 	if err := os.MkdirAll(decompilerDir, 0755); err != nil {
 		return err
 	}
 
-	// Files that should go in the root (outside decompiler package)
-	// These scripts import the decompiler package, so they must be outside
 	rootFiles := map[string]bool{
 		"unrpyc.py":      true,
 		"deobfuscate.py": true,
 	}
 
-	// Extract each file to the appropriate location
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -112,13 +108,10 @@ func ExtractUnrpyc(destDir string, python3 bool) error {
 			return err
 		}
 
-		// Determine destination path based on file type
 		var destPath string
 		if rootFiles[entry.Name()] {
-			// Main scripts go in destDir (can import decompiler package)
 			destPath = filepath.Join(destDir, entry.Name())
 		} else {
-			// Package files go in decompiler/
 			destPath = filepath.Join(decompilerDir, entry.Name())
 		}
 

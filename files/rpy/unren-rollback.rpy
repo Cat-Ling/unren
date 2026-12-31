@@ -1,6 +1,5 @@
 # UnRen Rollback Enabler
-# This file enables infinite rollback and unblocks developer rollback restrictions
-# Rollback: Mouse Wheel Up, Page Up, or Android Back button
+# Rollback: scroll wheel, Page Up, Android Back
 
 init 999 python:
     renpy.config.rollback_enabled = True
@@ -13,6 +12,9 @@ init 999 python:
     renpy.block_rollback = unren_noblock
 
     try:
-        config.keymap['rollback'] = ['K_PAGEUP', 'repeat_K_PAGEUP', 'K_AC_BACK', 'mousedown_4']
+        rollback_keys = config.keymap.setdefault('rollback', [])
+        for unren_key in ('K_PAGEUP', 'repeat_K_PAGEUP', 'anyrepeat_K_PAGEUP', 'anyrepeat_KP_PAGEUP', 'K_AC_BACK', 'mousedown_4'):
+            if unren_key not in rollback_keys:
+                rollback_keys.append(unren_key)
     except Exception:
         pass

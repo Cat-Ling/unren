@@ -64,3 +64,38 @@ func TestDetectGameDescendingRPAOrderAndVCVersion(t *testing.T) {
 		t.Fatalf("expected RenPyVersion 8 from version string, got %d", info8.RenPyVersion)
 	}
 }
+
+func TestDetectGameScriptVersionFallback(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "game")
+	renpyDir := filepath.Join(root, "renpy")
+	if err := os.MkdirAll(gameDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(renpyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(gameDir, "script_version.txt"), []byte("(7, 8, 2)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := DetectGame(root)
+	if err != nil {
+		t.Fatalf("DetectGame failed: %v", err)
+	}
+	if info.RenPyVersion != 7 {
+		t.Fatalf("expected RenPyVersion 7 from script_version.txt fallback, got %d", info.RenPyVersion)
+	}
+
+	// vc_version.py takes precedence over script_version.txt when both exist.
+	if err := os.WriteFile(filepath.Join(renpyDir, "vc_version.py"), []byte("version_tuple = (8, 3, 2, 0)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info2, err := DetectGame(root)
+	if err != nil {
+		t.Fatalf("DetectGame failed: %v", err)
+	}
+	if info2.RenPyVersion != 8 {
+		t.Fatalf("expected RenPyVersion 8 from vc_version.py over script_version.txt, got %d", info2.RenPyVersion)
+	}
+}

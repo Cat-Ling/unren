@@ -480,7 +480,7 @@ func hasAnyImageMagic(b []byte) bool {
 	if bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a")) {
 		return true
 	}
-	if bytes.HasPrefix(b, []byte("BM")) {
+	if len(b) >= 14 && b[0] == 'B' && b[1] == 'M' && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 {
 		return true
 	}
 	if len(b) >= 12 && bytes.Equal(b[4:8], []byte("ftyp")) {
@@ -496,7 +496,7 @@ func hasAnyAudioMagic(b []byte) bool {
 	if len(b) >= 12 && bytes.HasPrefix(b, []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WAVE")) {
 		return true
 	}
-	if len(b) >= 2 && b[0] == 0xff && (b[1]&0xe0) == 0xe0 {
+	if len(b) >= 4 && b[0] == 0xff && (b[1]&0xe0) == 0xe0 && (b[1]&0x18) != 0x08 && (b[1]&0x06) != 0x00 && (b[2]&0xf0) != 0xf0 && (b[2]&0x0c) != 0x0c {
 		return true
 	}
 	if len(b) >= 12 && bytes.Equal(b[4:8], []byte("ftyp")) {
@@ -529,12 +529,18 @@ func looksLikeText(b []byte) bool {
 	return true
 }
 
-// verifySealedKeySanity decrypts only the leading bytes of one representative entry
+// verifySealedKeySanity decrypts only the leading bytes of representative entries
 // to catch wrong ChaCha20 keys before creating directories or writing garbage to disk.
-// Strong binary container headers (rpyc, images, audio, video) are preferred over
-// text heuristics so legacy-encoded text files never cause false rejections.
+// Strong binary container headers are preferred over weak headers (.bmp, .mp3) and
+// text heuristics; up to two entries from the highest available tier are checked.
 func verifySealedKeySanity(src *os.File, entries []Entry, key []byte) error {
-	var textFallback *Entry
+	type sanityCandidate struct {
+		entry Entry
+		label string
+		check func([]byte) bool
+	}
+
+	var strong, weak, text []sanityCandidate
 	for i := range entries {
 		entry := &entries[i]
 		if !entry.Sealed || len(entry.Chunks) != 1 || entry.Chunks[0].Length <= rpa4MemberHdrBytes {
@@ -543,21 +549,47 @@ func verifySealedKeySanity(src *os.File, entries []Entry, key []byte) error {
 		ext := strings.ToLower(filepath.Ext(entry.Name))
 		switch ext {
 		case ".rpyc", ".rpymc":
-			return checkSealedSample(src, *entry, key, "RENPY RPC2/RPC1", hasAnyRPYCMagic)
-		case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif":
-			return checkSealedSample(src, *entry, key, "image header", hasAnyImageMagic)
-		case ".ogg", ".opus", ".wav", ".flac", ".mp3", ".m4a":
-			return checkSealedSample(src, *entry, key, "audio header", hasAnyAudioMagic)
+			if len(strong) < 2 {
+				strong = append(strong, sanityCandidate{*entry, "RENPY RPC2/RPC1", hasAnyRPYCMagic})
+			}
+		case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif":
+			if len(strong) < 2 {
+				strong = append(strong, sanityCandidate{*entry, "image header", hasAnyImageMagic})
+			}
+		case ".ogg", ".opus", ".wav", ".flac", ".m4a":
+			if len(strong) < 2 {
+				strong = append(strong, sanityCandidate{*entry, "audio header", hasAnyAudioMagic})
+			}
 		case ".webm", ".mkv", ".mp4", ".ogv":
-			return checkSealedSample(src, *entry, key, "video header", hasAnyVideoMagic)
+			if len(strong) < 2 {
+				strong = append(strong, sanityCandidate{*entry, "video header", hasAnyVideoMagic})
+			}
+		case ".bmp":
+			if len(weak) < 2 {
+				weak = append(weak, sanityCandidate{*entry, "image header", hasAnyImageMagic})
+			}
+		case ".mp3":
+			if len(weak) < 2 {
+				weak = append(weak, sanityCandidate{*entry, "audio header", hasAnyAudioMagic})
+			}
 		case ".rpy", ".rpym", ".txt", ".json":
-			if textFallback == nil {
-				textFallback = entry
+			if len(text) < 1 {
+				text = append(text, sanityCandidate{*entry, "text content", looksLikeText})
 			}
 		}
 	}
-	if textFallback != nil {
-		return checkSealedSample(src, *textFallback, key, "text content", looksLikeText)
+
+	selected := strong
+	if len(selected) == 0 {
+		selected = weak
+	}
+	if len(selected) == 0 {
+		selected = text
+	}
+	for _, c := range selected {
+		if err := checkSealedSample(src, c.entry, key, c.label, c.check); err != nil {
+			return err
+		}
 	}
 	return nil
 }

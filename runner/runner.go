@@ -75,8 +75,8 @@ func (r *Runner) findPython() (string, string, bool, error) {
 				if filepath.Base(cur) == "Contents" {
 					macExePath := filepath.Join(cur, "MacOS", "python")
 					if info, err := os.Stat(macExePath); err == nil && !info.IsDir() {
-						isPy3 := r.GameInfo.RenPyVersion != 7
-						pythonLib := r.findPythonLib(libDir)
+						isPy3 := !(r.GameInfo.RenPyVersion > 0 && r.GameInfo.RenPyVersion < 8)
+						pythonLib := r.findPythonLib(libDir, isPy3)
 						return macExePath, pythonLib, isPy3, nil
 					}
 					break
@@ -86,9 +86,9 @@ func (r *Runner) findPython() (string, string, bool, error) {
 
 		osPrefix, archCandidates := hostPlatformTargets()
 
-		// Prefer Python 3 (Ren'Py 8) unless Ren'Py 7 was explicitly detected
+		// Prefer Python 3 (Ren'Py 8) unless Ren'Py <8 was explicitly detected
 		checkOrder := []bool{true, false}
-		if r.GameInfo.RenPyVersion == 7 {
+		if r.GameInfo.RenPyVersion > 0 && r.GameInfo.RenPyVersion < 8 {
 			checkOrder = []bool{false, true}
 		}
 
@@ -109,7 +109,7 @@ func (r *Runner) findPython() (string, string, bool, error) {
 				}
 				for _, pyDir := range patterns {
 					if pythonExe := r.getPythonExe(pyDir); pythonExe != "" {
-						pythonLib := r.findPythonLib(pyDir)
+						pythonLib := r.findPythonLib(pyDir, wantPy3)
 						return pythonExe, pythonLib, wantPy3, nil
 					}
 				}
@@ -163,7 +163,7 @@ func hostPlatformTargets() (string, []string) {
 }
 
 func findSystemPython(renpyVersion int) (string, bool) {
-	if renpyVersion == 7 {
+	if renpyVersion > 0 && renpyVersion < 8 {
 		for _, name := range []string{"python2", "python2.7"} {
 			if path, err := exec.LookPath(name); err == nil {
 				out, err := exec.Command(path, "-c", "import sys; print(sys.version_info[0])").Output()
@@ -223,6 +223,7 @@ func (r *Runner) getPythonExe(pyDir string) string {
 }
 
 // searchForPython recursively searches libDir for a host-OS-compatible python executable.
+// When RenPyVersion is known, it prefers a matching major version instead of the first alphabetical hit.
 func (r *Runner) searchForPython(libDir string) (string, string, bool) {
 	var pythonNames []string
 	if runtime.GOOS == "windows" {
@@ -231,9 +232,12 @@ func (r *Runner) searchForPython(libDir string) (string, string, bool) {
 		pythonNames = []string{"python", "python3"}
 	}
 
-	var found string
-	var foundDir string
-	var isPy3 bool
+	type candidate struct {
+		path  string
+		dir   string
+		isPy3 bool
+	}
+	var candidates []candidate
 
 	_ = filepath.Walk(libDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -254,54 +258,87 @@ func (r *Runner) searchForPython(libDir string) (string, string, bool) {
 		}
 		for _, name := range pythonNames {
 			if strings.EqualFold(info.Name(), name) {
-				found = path
-				foundDir = filepath.Dir(path)
 				lowerPath := strings.ToLower(path)
-				isPy3 = strings.Contains(lowerPath, "py3") || strings.Contains(lowerPath, "python3")
-				return filepath.SkipAll
+				isPy3 := strings.Contains(lowerPath, "py3") || strings.Contains(lowerPath, "python3")
+				candidates = append(candidates, candidate{
+					path:  path,
+					dir:   filepath.Dir(path),
+					isPy3: isPy3,
+				})
+				break
 			}
 		}
 		return nil
 	})
 
-	if found != "" {
-		pythonLib := r.findPythonLib(foundDir)
-		return found, pythonLib, isPy3
+	if len(candidates) == 0 {
+		return "", "", false
 	}
-	return "", "", false
+
+	chosen := candidates[0]
+	wantPy2 := r.GameInfo.RenPyVersion > 0 && r.GameInfo.RenPyVersion < 8
+	wantPy3 := r.GameInfo.RenPyVersion >= 8
+	if wantPy2 || wantPy3 {
+		for _, c := range candidates {
+			if (wantPy2 && !c.isPy3) || (wantPy3 && c.isPy3) {
+				chosen = c
+				break
+			}
+		}
+	}
+
+	pythonLib := r.findPythonLib(chosen.dir, chosen.isPy3)
+	return chosen.path, pythonLib, chosen.isPy3
 }
 
-// findPythonLib finds the Python standard library directory containing encodings/.
-func (r *Runner) findPythonLib(pythonHome string) string {
-	entries, err := os.ReadDir(pythonHome)
-	if err != nil {
-		return ""
+// findPythonLib locates the Python standard library matching the interpreter major version.
+// Ren'Py 8 (and modern Ren'Py 7) keeps it beside the platform directory (e.g. lib/python3.9),
+// while legacy builds place it inside the interpreter directory or as a .zip archive.
+func (r *Runner) findPythonLib(pythonHome string, isPy3 bool) string {
+	major := "2"
+	if isPy3 {
+		major = "3"
 	}
 
-	for _, entry := range entries {
-		if entry.IsDir() && strings.HasPrefix(strings.ToLower(entry.Name()), "python") {
-			libPath := filepath.Join(pythonHome, entry.Name())
-			if _, err := os.Stat(filepath.Join(libPath, "encodings")); err == nil {
-				return libPath
+	legacyLib := filepath.Join(pythonHome, "Lib")
+	if info, err := os.Stat(filepath.Join(legacyLib, "encodings")); err == nil && info.IsDir() {
+		return legacyLib
+	}
+
+	parent := filepath.Dir(pythonHome)
+	patterns := [][2]string{
+		{filepath.Join(pythonHome, "lib"), "python" + major + "*"},
+		{pythonHome, "python" + major + "*"},
+		{parent, "python" + major + "*"},
+	}
+	if !isPy3 {
+		patterns = append(patterns, [2]string{parent, "pythonlib2*"})
+	}
+
+	// Use os.ReadDir + filepath.Match on entry names so "[" in game paths is never treated as a glob.
+	for _, p := range patterns {
+		dir, namePattern := p[0], strings.ToLower(p[1])
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			matched, err := filepath.Match(namePattern, strings.ToLower(entry.Name()))
+			if err != nil || !matched {
+				continue
+			}
+			candidate := filepath.Join(dir, entry.Name())
+			if entry.IsDir() {
+				if info, err := os.Stat(filepath.Join(candidate, "encodings")); err == nil && info.IsDir() {
+					return candidate
+				}
+			} else if strings.EqualFold(filepath.Ext(candidate), ".zip") {
+				return candidate
 			}
 		}
 	}
 
-	var foundLib string
-	_ = filepath.Walk(pythonHome, func(path string, info os.FileInfo, err error) error {
-		if err != nil || !info.IsDir() {
-			return nil
-		}
-		if strings.HasPrefix(strings.ToLower(info.Name()), "python") {
-			if _, err := os.Stat(filepath.Join(path, "encodings")); err == nil {
-				foundLib = path
-				return filepath.SkipAll
-			}
-		}
-		return nil
-	})
-
-	return foundLib
+	return ""
 }
 
 // SetupTempDir creates an isolated temporary directory for embedded decompiler scripts.
@@ -341,23 +378,21 @@ func (r *Runner) getPythonEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		upper := strings.ToUpper(kv)
-		if strings.HasPrefix(upper, "PYTHONHOME=") || strings.HasPrefix(upper, "PYTHONPATH=") {
+		if strings.HasPrefix(upper, "PYTHONHOME=") ||
+			strings.HasPrefix(upper, "PYTHONPATH=") ||
+			strings.HasPrefix(upper, "PYTHONIOENCODING=") ||
+			strings.HasPrefix(upper, "PYTHONUTF8=") {
 			continue
 		}
 		env = append(env, kv)
 	}
 
 	var paths []string
-	// Only override PYTHONHOME when a bundled stdlib (encodings/) was actually verified.
+	// Only override PYTHONHOME when a bundled stdlib was actually verified.
 	if r.PythonLib != "" {
 		pythonHome := filepath.Dir(r.PythonExe)
-		if filepath.Base(pythonHome) == "MacOS" {
-			for cur := r.PythonLib; cur != filepath.Dir(cur); cur = filepath.Dir(cur) {
-				if filepath.Base(cur) == "lib" {
-					pythonHome = filepath.Dir(cur)
-					break
-				}
-			}
+		if libDir := filepath.Dir(r.PythonLib); strings.EqualFold(filepath.Base(libDir), "lib") {
+			pythonHome = filepath.Dir(libDir)
 		}
 		env = append(env, fmt.Sprintf("PYTHONHOME=%s", pythonHome))
 		paths = append(paths, pythonHome, r.PythonLib)
@@ -372,7 +407,19 @@ func (r *Runner) getPythonEnv() []string {
 		env = append(env, fmt.Sprintf("PYTHONPATH=%s", strings.Join(paths, sep)))
 	}
 
+	env = append(env, "PYTHONIOENCODING=utf-8:replace")
+	if r.IsPython3 {
+		env = append(env, "PYTHONUTF8=1")
+	}
+
 	return env
+}
+
+var globEscaper = strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]")
+
+// escapeGlobPath escapes glob metacharacters because unrpyc expands CLI arguments with glob.glob().
+func escapeGlobPath(p string) string {
+	return globEscaper.Replace(p)
 }
 
 // expectedSourcePath maps foo.rpyc -> foo.rpy and foo.rpymc -> foo.rpym.
@@ -469,7 +516,13 @@ func (r *Runner) DecompileAllRPYCContext(ctx context.Context, force bool) (*Deco
 		if !r.IsPython3 {
 			args = append(args, "--init-offset")
 		}
-		args = append(args, batch...)
+		for _, compiledPath := range batch {
+			argPath := compiledPath
+			if rel, relErr := filepath.Rel(gameDir, compiledPath); relErr == nil && rel != "" {
+				argPath = rel
+			}
+			args = append(args, escapeGlobPath(argPath))
+		}
 
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -485,10 +538,15 @@ func (r *Runner) DecompileAllRPYCContext(ctx context.Context, force bool) (*Deco
 
 		batchFailures := 0
 		outStr := string(output)
-		failedSet := parseUnrpycFailures(outStr, batch, gameDir)
-		// If unrpyc crashed/exited non-zero without attributing specific files, fail the whole batch
-		// so --force --clean never deletes .rpyc files against stale .rpy files.
-		batchCrashed := cmdErr != nil && len(failedSet) == 0
+		lowerOut := strings.ToLower(outStr)
+		failedSet := parseUnrpycFailures(outStr, batch, gameDir, force)
+		// If unrpyc crashed or silently matched no files without attributing specific entries,
+		// fail the whole batch so --force --clean never deletes .rpyc files against stale .rpy files.
+		noFilesRan := len(batch) > 0 && (strings.Contains(lowerOut, "found no script files to decompile") ||
+			strings.Contains(lowerOut, "no script files to decompile") ||
+			strings.Contains(lowerOut, "0 files were successfully decompiled") ||
+			strings.Contains(lowerOut, "0 file were successfully decompiled"))
+		batchCrashed := (cmdErr != nil || noFilesRan) && len(failedSet) == 0
 		for _, compiledPath := range batch {
 			srcPath := expectedSourcePath(compiledPath)
 			_, statErr := os.Stat(srcPath)
@@ -497,14 +555,14 @@ func (r *Runner) DecompileAllRPYCContext(ctx context.Context, force bool) (*Deco
 				res.Success++
 				res.Cleanable = append(res.Cleanable, compiledPath)
 			} else {
-				fmt.Printf("    - Failed to decompile \"%s\": %s not created or decompilation reported an error.\n", filepath.Base(compiledPath), filepath.Base(srcPath))
+				fmt.Fprintf(os.Stderr, "    - Failed \"%s\": %s missing or unrpyc reported an error\n", filepath.Base(compiledPath), filepath.Base(srcPath))
 				res.Failed++
 				batchFailures++
 			}
 		}
 
 		if (cmdErr != nil || batchFailures > 0) && len(output) > 0 {
-			fmt.Printf("    Output:\n%s\n", string(output))
+			fmt.Fprintf(os.Stderr, "    Output:\n%s\n", string(output))
 		}
 	}
 
@@ -513,17 +571,24 @@ func (r *Runner) DecompileAllRPYCContext(ctx context.Context, force bool) (*Deco
 
 // parseUnrpycFailures scans unrpyc output (even when unrpyc exits 0) to detect
 // per-file decompilation failures so -f -c never deletes .rpyc files on stale .rpy hits.
-func parseUnrpycFailures(outStr string, batch []string, gameDir string) map[string]bool {
+func parseUnrpycFailures(outStr string, batch []string, gameDir string, force bool) map[string]bool {
 	failed := make(map[string]bool)
 	if outStr == "" {
 		return failed
 	}
-	lowerOut := strings.ToLower(outStr)
-	hasAnyErr := strings.Contains(lowerOut, "error") ||
-		strings.Contains(lowerOut, "exception") ||
-		strings.Contains(lowerOut, "traceback") ||
-		strings.Contains(lowerOut, "failed")
-	if !hasAnyErr {
+	isFailureLine := func(lower string) bool {
+		if strings.Contains(lower, "error") ||
+			strings.Contains(lower, "exception") ||
+			strings.Contains(lower, "traceback") ||
+			strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "not found") ||
+			strings.Contains(lower, "did not have the correct header") ||
+			strings.Contains(lower, "badrpycexception") {
+			return true
+		}
+		return force && strings.Contains(lower, "skipping ")
+	}
+	if !isFailureLine(strings.ToLower(outStr)) {
 		return failed
 	}
 
@@ -566,12 +631,7 @@ func parseUnrpycFailures(outStr string, batch []string, gameDir string) map[stri
 				}
 			}
 		}
-		lowerLine := strings.ToLower(line)
-		isErrLine := strings.Contains(lowerLine, "error") ||
-			strings.Contains(lowerLine, "exception") ||
-			strings.Contains(lowerLine, "traceback") ||
-			strings.Contains(lowerLine, "failed")
-		if !isErrLine {
+		if !isFailureLine(strings.ToLower(line)) {
 			continue
 		}
 		matchedAny := false
