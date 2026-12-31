@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -21,7 +22,7 @@ import (
 	"github.com/unren/unren-go/utils"
 )
 
-var version = "0.0.11"
+var version = "1.0.0"
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
@@ -401,9 +402,11 @@ func isHeadless() bool {
 		return true
 	}
 	// Treat /dev/null stdin (cron, systemd, background jobs) as headless.
-	if info, err := os.Stdin.Stat(); err == nil {
-		if nullInfo, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, nullInfo) {
-			return true
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stdin.Stat(); err == nil {
+			if nullInfo, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, nullInfo) {
+				return true
+			}
 		}
 	}
 	return false

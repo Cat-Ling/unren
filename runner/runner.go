@@ -390,12 +390,23 @@ func (r *Runner) getPythonEnv() []string {
 	var paths []string
 	// Only override PYTHONHOME when a bundled stdlib was actually verified.
 	if r.PythonLib != "" {
-		pythonHome := filepath.Dir(r.PythonExe)
-		if libDir := filepath.Dir(r.PythonLib); strings.EqualFold(filepath.Base(libDir), "lib") {
-			pythonHome = filepath.Dir(libDir)
+		exeDir := filepath.Dir(r.PythonExe)
+		pythonHome := exeDir
+		if r.IsPython3 || filepath.Base(exeDir) == "MacOS" {
+			if libDir := filepath.Dir(r.PythonLib); strings.EqualFold(filepath.Base(libDir), "lib") {
+				pythonHome = filepath.Dir(libDir)
+			}
 		}
 		env = append(env, fmt.Sprintf("PYTHONHOME=%s", pythonHome))
-		paths = append(paths, pythonHome, r.PythonLib)
+		paths = append(paths, pythonHome)
+		// Ren'Py 7 Windows splits stdlib across <exeDir>/Lib (site.pyo, os.pyo) and lib/pythonlib2.7 (encodings/).
+		if !r.IsPython3 {
+			exeLib := filepath.Join(exeDir, "Lib")
+			if info, err := os.Stat(exeLib); err == nil && info.IsDir() && !strings.EqualFold(exeLib, r.PythonLib) {
+				paths = append(paths, exeLib)
+			}
+		}
+		paths = append(paths, r.PythonLib)
 	}
 
 	if r.TempDir != "" {
@@ -620,9 +631,16 @@ func parseUnrpycFailures(outStr string, batch []string, gameDir string, force bo
 
 	lines := strings.Split(outStr, "\n")
 	activeFile := ""
+	inWarning := false
 	for _, line := range lines {
-		// Track the most recently announced file being decompiled (handles long tracebacks)
-		if strings.Contains(line, "Decompiling ") || strings.Contains(line, "Error while decompiling ") {
+		trimmed := strings.TrimSpace(line)
+		lowerTrimmed := strings.ToLower(trimmed)
+		// Stop at the summary block so "> N files failed ... due to errors." cannot taint activeFile.
+		if strings.Contains(lowerTrimmed, "results summary:") {
+			break
+		}
+		if strings.HasPrefix(trimmed, "Decompiling ") {
+			inWarning = false
 			activeFile = ""
 			for _, p := range batch {
 				if matchPath(line, p) {
@@ -630,8 +648,31 @@ func parseUnrpycFailures(outStr string, batch []string, gameDir string, force bo
 					break
 				}
 			}
+			continue
 		}
-		if !isFailureLine(strings.ToLower(line)) {
+		if strings.HasPrefix(trimmed, "Error while decompiling ") {
+			inWarning = false
+			activeFile = ""
+			for _, p := range batch {
+				if matchPath(line, p) {
+					activeFile = p
+					failed[p] = true
+					break
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Warning:") {
+			inWarning = true
+			continue
+		}
+		if inWarning {
+			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+				continue
+			}
+			inWarning = false
+		}
+		if !isFailureLine(lowerTrimmed) {
 			continue
 		}
 		matchedAny := false
